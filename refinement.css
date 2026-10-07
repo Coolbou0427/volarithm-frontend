@@ -421,6 +421,13 @@ body #page-admin .admin-commands-card .btn{
     width:100% !important;
     min-height:42px;
 }
+body #page-admin .admin-control-card .admin-bot-wrap{
+    justify-content:center;
+    gap:20px;
+}
+body #page-admin .admin-control-card .admin-bot-copy{
+    margin:0;
+}
 body #page-admin .admin-policy-card .control-stack{
     grid-template-columns:minmax(0,1fr) !important;
     gap:10px;
@@ -449,6 +456,321 @@ body #page-admin .history-wrap{ width:100%; max-height:330px; overflow:auto; }
 body #page-admin .history-wrap table{ width:100%; table-layout:fixed; }
 body #page-admin .history-wrap th:last-child,
 body #page-admin .history-wrap td:last-child{ text-align:right; }
+
+/* Home controls, finalized daily P&L, and ledger alignment ---------------- */
+body #page-user .user-page-heading{
+    display:flex;
+    align-items:flex-end !important;
+    justify-content:space-between;
+    gap:18px;
+}
+body #page-user .home-account-toolbar{
+    position:relative;
+    z-index:45;
+    display:flex;
+    align-items:center;
+    gap:10px;
+    margin:0 0 2px auto;
+}
+body #page-user .home-account-toolbar label,
+body #page-user .market-date-control label{
+    color:#738398;
+    font-size:10px;
+    font-weight:700;
+    letter-spacing:.08em;
+    text-transform:uppercase;
+}
+body #page-user .home-account-toolbar .tz-select{ width:220px; }
+body #page-user .home-account-toolbar #user-account-ui,
+body #page-user .market-date-control{ position:relative; z-index:46; }
+body #page-user .home-account-toolbar #user-account-menu,
+body #page-user .market-date-control .tz-select-menu{
+    max-height:min(320px, calc(100vh - 32px));
+    overflow-y:auto;
+    overscroll-behavior:contain;
+}
+body #page-user .market-heading-row{
+    align-items:flex-start;
+    gap:16px;
+}
+body #page-user .market-heading-controls{
+    display:flex;
+    align-items:flex-end;
+    justify-content:flex-end;
+    gap:14px;
+}
+body #page-user .market-date-control{
+    display:flex;
+    flex-direction:column;
+    align-items:stretch;
+    gap:5px;
+    min-width:184px;
+}
+body #page-user .market-date-control .tz-select-btn,
+body #page-user .home-account-toolbar .tz-select-btn{
+    min-height:40px;
+    border-radius:10px;
+    background:#0b1118;
+}
+body #page-user .market-date-control .tz-select-menu{ min-width:100%; }
+body #page-user .daily-pnl-card{
+    grid-column:1 / -1;
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:24px;
+    min-height:118px;
+    padding:22px 24px;
+    overflow:hidden;
+    background:linear-gradient(120deg, rgba(16,28,40,.98), rgba(12,20,29,.98));
+}
+body #page-user .daily-pnl-card h3{
+    margin:4px 0 0;
+    font-size:18px;
+}
+body #page-user .daily-pnl-card p{
+    margin:7px 0 0;
+    color:#718399;
+    font-size:12px;
+}
+body #page-user > .trade-history-card{
+    overflow:hidden !important;
+    border-radius:20px;
+}
+body #page-user .trade-history-card .table-wrap{
+    overflow:auto;
+    border:0;
+    border-top:1px solid rgba(151,169,194,.10);
+    border-radius:0 0 20px 20px;
+}
+body #page-user .trade-history-card table{
+    width:100%;
+    table-layout:fixed;
+}
+body #page-user .trade-history-card th:nth-child(1),
+body #page-user .trade-history-card td:nth-child(1){ width:22%; text-align:left; }
+body #page-user .trade-history-card th:nth-child(2),
+body #page-user .trade-history-card td:nth-child(2){ width:24%; text-align:left; }
+body #page-user .trade-history-card th:nth-child(n+3),
+body #page-user .trade-history-card td:nth-child(n+3){ width:18%; text-align:right; }
+body #page-user .trade-history-card tbody tr:last-child td{ border-bottom:0; }
+
+/* About cards: keep the descriptive copy visually attached to its title. */
+body #page-home .about-detail-card .about-card-heading{ padding-bottom:8px; }
+body #page-home .about-detail-card > p{ padding:10px 24px 26px; }
+
+@media (max-width: 940px){
+    body #page-user .daily-pnl-card{ grid-column:1; }
+}
+@media (max-width: 620px){
+    body #page-user .user-page-heading{
+        align-items:flex-start !important;
+        flex-direction:column;
+    }
+    body #page-user .home-account-toolbar{ width:100%; margin-left:0; }
+    body #page-user .home-account-toolbar .tz-select{ flex:1; width:auto; }
+    body #page-user .market-heading-row{ flex-direction:column; }
+    body #page-user .market-heading-controls{ width:100%; justify-content:space-between; align-items:flex-end; }
+    body #page-user .market-date-control{ flex:1; max-width:210px; }
+    body #page-user .daily-pnl-card{ align-items:flex-start; flex-direction:column; gap:16px; }
+    body #page-user .daily-pnl-amount-wrap{ align-items:flex-start; }
+    body #page-user .trade-history-card th:nth-child(1),
+    body #page-user .trade-history-card td:nth-child(1){ width:29%; }
+    body #page-user .trade-history-card th:nth-child(2),
+    body #page-user .trade-history-card td:nth-child(2){ width:25%; }
+    body #page-user .trade-history-card th:nth-child(n+3),
+    body #page-user .trade-history-card td:nth-child(n+3){ width:15.33%; }
+    body #page-home .about-detail-card > p{ padding-top:8px; }
+}
+
+/* Follow-up dashboard polish --------------------------------------------- */
+@media (min-width: 941px){
+    body #page-user > .user-page-heading{
+        grid-column:1 !important;
+        align-self:end;
+    }
+    body #page-user > .home-account-toolbar{
+        grid-column:2 !important;
+        align-self:end;
+        justify-content:flex-end;
+        margin:0 !important;
+    }
+}
+body #page-user .home-account-toolbar{
+    position:relative;
+    z-index:200;
+}
+body #page-user .home-account-toolbar #user-account-ui{ z-index:201; }
+body #page-user .home-account-toolbar #user-account-menu{ z-index:202; }
+body #page-user .market-overview-card{ position:relative; z-index:1; }
+body #page-user .market-date-control{ z-index:20; }
+body #page-user .market-date-control .tz-select-menu{ z-index:21; }
+
+body #page-user .daily-pnl-card{
+    display:block;
+    min-height:0;
+    padding:0;
+}
+body #page-user .daily-pnl-heading{
+    padding:22px 24px 15px;
+    border-bottom:1px solid rgba(151,169,194,.09);
+}
+body #page-user .daily-pnl-heading h3{ margin:4px 0 0; }
+body #page-user .daily-pnl-heading p{ margin:7px 0 0; }
+body #page-user .daily-pnl-list{
+    max-height:278px;
+    overflow-y:auto;
+    /* Let a wheel gesture continue to the page when this short list has
+       nothing of its own to scroll. */
+    overscroll-behavior:auto;
+    scrollbar-width:thin;
+    scrollbar-color:#4d79bb #0a1017;
+}
+body #page-user .daily-pnl-list::-webkit-scrollbar,
+body #page-user .trade-history-card .table-wrap::-webkit-scrollbar{
+    width:10px;
+    height:10px;
+}
+body #page-user .daily-pnl-list::-webkit-scrollbar-track,
+body #page-user .trade-history-card .table-wrap::-webkit-scrollbar-track{
+    background:#0a1017;
+    border-radius:999px;
+}
+body #page-user .daily-pnl-list::-webkit-scrollbar-thumb,
+body #page-user .trade-history-card .table-wrap::-webkit-scrollbar-thumb{
+    border:3px solid #0a1017;
+    border-radius:999px;
+    background:linear-gradient(180deg, #5b8def, #385f9d);
+}
+body #page-user .daily-pnl-list::-webkit-scrollbar-thumb:hover,
+body #page-user .trade-history-card .table-wrap::-webkit-scrollbar-thumb:hover{
+    background:linear-gradient(180deg, #7ba6ff, #4c79c4);
+}
+body #page-user .daily-pnl-row{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:18px;
+    min-height:64px;
+    padding:12px 24px;
+    border-bottom:1px solid rgba(151,169,194,.075);
+}
+body #page-user .daily-pnl-row:last-child{ border-bottom:0; }
+body #page-user .daily-pnl-row:hover{ background:rgba(91,141,239,.045); }
+body #page-user .daily-pnl-copy,
+body #page-user .daily-pnl-numbers{
+    display:flex;
+    flex-direction:column;
+    min-width:0;
+    gap:3px;
+}
+body #page-user .daily-pnl-numbers{ align-items:flex-end; }
+body #page-user .daily-pnl-day{ color:#dce7f4; font-size:13px; font-weight:700; }
+body #page-user .daily-pnl-detail{ color:#718399; font-size:11px; }
+body #page-user .daily-pnl-result{ color:#dce7f4; font-size:17px; font-weight:760; font-variant-numeric:tabular-nums; }
+body #page-user .daily-pnl-return{ color:#8295aa; font-size:11px; font-weight:650; font-variant-numeric:tabular-nums; }
+body #page-user .daily-pnl-row.positive .daily-pnl-result,
+body #page-user .daily-pnl-row.positive .daily-pnl-return{ color:#4ed3a8; }
+body #page-user .daily-pnl-row.negative .daily-pnl-result,
+body #page-user .daily-pnl-row.negative .daily-pnl-return{ color:#f18484; }
+body #page-user .daily-pnl-empty{ padding:24px; color:#718399; font-size:13px; }
+body #page-user .trade-history-card .table-wrap{
+    scrollbar-width:thin;
+    scrollbar-color:#4d79bb #0a1017;
+}
+
+body #page-home .about-process-card .about-card-heading{ padding-bottom:8px; }
+body #page-home .about-process-card .about-process-body{ padding-top:8px; }
+
+body .yahoo-graph-card .ym-btc-move{
+    display:inline-flex;
+    align-items:center;
+    min-height:28px;
+    padding:0 10px;
+    border:1px solid rgba(151,169,194,.14);
+    border-radius:8px;
+    color:#8ca0b8;
+    background:#10171f;
+    font-size:11px;
+    font-weight:700;
+    font-variant-numeric:tabular-nums;
+}
+body .yahoo-graph-card .ym-btc-move.pos{ color:#4ed3a8; border-color:rgba(78,211,168,.24); }
+body .yahoo-graph-card .ym-btc-move.neg{ color:#f18484; border-color:rgba(241,132,132,.24); }
+
+/* Make the status labels comfortably readable without overpowering values. */
+body #page-user .status-overview-card .stat .k{
+    font-size:12px;
+    letter-spacing:.095em;
+}
+body #page-user .status-overview-card .stat,
+body #page-user .status-overview-card .stat:nth-last-child(-n+2){
+    border-radius:0 !important;
+}
+body #page-user .status-overview-card .stat:not(:last-child){
+    border-bottom:1px solid rgba(151,169,194,.16) !important;
+}
+
+/* The invested amount is a first-class status value, including its shimmer. */
+body #page-user #user-market-exposure{ --status-value-width:78px; }
+body #page-user #user-market-exposure:not(.loading-text){ min-width:5.5ch !important; }
+body #page-user #user-market-exposure.loading-text{
+    display:flex;
+    width:var(--status-value-width) !important;
+    min-width:var(--status-value-width) !important;
+    max-width:var(--status-value-width);
+}
+body #page-user #user-market-exposure.loading-text::after{
+    width:100%;
+    height:20px;
+    margin:0;
+    border-radius:6px;
+    transform:none;
+}
+
+/* One shared scrollbar treatment for every scrollable surface in the app. */
+html,
+body,
+*{
+    scrollbar-width:thin;
+    scrollbar-color:#4d79bb #0a1017;
+}
+*::-webkit-scrollbar{ width:10px; height:10px; }
+*::-webkit-scrollbar-track{ background:#0a1017; border-radius:999px; }
+*::-webkit-scrollbar-thumb{
+    border:3px solid #0a1017;
+    border-radius:999px;
+    background:linear-gradient(180deg, #5b8def, #385f9d);
+}
+*::-webkit-scrollbar-thumb:hover{ background:linear-gradient(180deg, #7ba6ff, #4c79c4); }
+body #page-user #trades-wrap,
+body #page-admin .history-wrap,
+body #page-user .home-account-toolbar #user-account-menu{
+    scrollbar-width:thin;
+    scrollbar-color:#4d79bb #0a1017;
+}
+body #page-user #trades-wrap::-webkit-scrollbar,
+body #page-admin .history-wrap::-webkit-scrollbar,
+body #page-user .home-account-toolbar #user-account-menu::-webkit-scrollbar{ width:10px; height:10px; }
+body #page-user #trades-wrap::-webkit-scrollbar-track,
+body #page-admin .history-wrap::-webkit-scrollbar-track,
+body #page-user .home-account-toolbar #user-account-menu::-webkit-scrollbar-track{ background:#0a1017; border-radius:999px; }
+body #page-user #trades-wrap::-webkit-scrollbar-thumb,
+body #page-admin .history-wrap::-webkit-scrollbar-thumb,
+body #page-user .home-account-toolbar #user-account-menu::-webkit-scrollbar-thumb{
+    border:3px solid #0a1017;
+    border-radius:999px;
+    background:linear-gradient(180deg, #5b8def, #385f9d);
+}
+
+@media (max-width: 940px){
+    body #page-user > .user-page-heading,
+    body #page-user > .home-account-toolbar{ grid-column:1 !important; }
+}
+@media (max-width: 620px){
+    body #page-user .daily-pnl-row{ padding:12px 17px; }
+    body #page-user .daily-pnl-heading{ padding:18px 17px 13px; }
+}
 body #page-admin .trading-accounts-list{ gap:14px; background:transparent; }
 body #page-admin .trading-account-item{
     border:0 !important;
@@ -562,6 +884,35 @@ body #shutdown-bot-btn:hover,
 body #emergency-confirm:hover{
     background:linear-gradient(180deg,#ca4852,#a32933) !important;
     border-color:#e06a72 !important;
+}
+
+/* Flat elevation system: reserve depth for actual surfaces, never glows. */
+body *{
+    box-shadow:none !important;
+}
+body :is(
+    .card,
+    dialog,
+    .nav-drop,
+    .user-drop,
+    .toast,
+    .login-shell,
+    [class*="modal"],
+    [class*="popover"],
+    [class*="dropdown"],
+    [class*="menu"]
+){
+    box-shadow:0 2px 8px rgba(0,0,0,.18) !important;
+}
+body .btn,
+body .btn:hover,
+body .btn:focus-visible,
+body .btn:active,
+body input:focus,
+body select:focus,
+body textarea:focus{
+    box-shadow:none !important;
+    transform:none !important;
 }
 
 @media (max-width:1050px){

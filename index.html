@@ -4,8 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Volarithm</title>
-    <link rel="stylesheet" href="/static/style.css?v=20260716-modern-workspace-r31" />
-    <link rel="stylesheet" href="/static/refinement.css?v=20260716-modern-workspace-r31" />
+    <link rel="stylesheet" href="/static/style.css?v=20260726-live-market-r44" />
+    <link rel="stylesheet" href="/static/refinement.css?v=20260726-live-market-r44" />
     <!-- Polymarket embed will be loaded on demand in script; removed modulepreload to avoid preload/CORS quirks -->
     <style>
         /* Prevent initial flash of the wrong page before JS routing runs */
@@ -148,6 +148,17 @@
                 <p class="section-intro">A live view of your strategy, market, and confirmed activity.</p>
             </div>
         </div>
+        <div class="toolbar home-account-toolbar hidden" id="account-toolbar">
+            <label for="user-account" id="user-account-label">Viewing account</label>
+            <div class="tz-select" id="user-account-ui">
+                <button type="button" id="user-account-btn" class="tz-select-btn" aria-haspopup="listbox" aria-expanded="false">
+                    <span id="user-account-btn-label">All accounts</span>
+                    <span class="tz-caret" aria-hidden="true"></span>
+                </button>
+                <div id="user-account-menu" class="tz-select-menu hidden" role="listbox" aria-label="Account options"></div>
+            </div>
+            <select id="user-account" class="sr-only-select" aria-labelledby="user-account-label"></select>
+        </div>
                 <!-- User Stats Box -->
                 <div class="card status-overview-card" style="margin-bottom:16px; max-width: 1100px; margin-left:auto; margin-right:auto;">
                     <div class="section-heading-row">
@@ -164,11 +175,8 @@
                             <span class="v loading-text" id="user-current-stake" style="min-width: 6ch;">Loading...</span>
                         </div>
                         <div class="stat">
-                            <span class="k">Trading Status</span>
-                            <span class="v loading-text" id="user-bot-status" style="min-width: 6ch;">
-                                <span class="status-indicator" id="status-indicator">&#9679;</span>
-                                <span id="status-text"></span>
-                            </span>
+                            <span class="k">Currently Invested</span>
+                            <span class="v loading-text" id="user-market-exposure" style="min-width: 6ch;">Loading...</span>
                         </div>
                         <div class="stat">
                             <span class="k">Wallet Balance</span>
@@ -185,20 +193,17 @@
                         <div class="polymarket-chart-frame" id="polymarket-embed-host" role="region" aria-label="Bitcoin market price chart"></div>
                     </div>
                 </div>
+            <div class="card daily-pnl-card" aria-live="polite">
+                <div class="daily-pnl-heading">
+                    <span class="section-kicker">Closed market day</span>
+                    <h3>Daily Profit &amp; Loss</h3>
+                    <p>Confirmed results from prior calendar days.</p>
+                </div>
+                <div class="daily-pnl-list" id="daily-pnl-list" role="list" aria-label="Finalized daily profit and loss"></div>
+            </div>
             <div class="card trade-history-card" style="max-width: 1100px; margin-left:auto; margin-right:auto;">
                 <div class="trade-history-heading">
                     <div><span class="section-kicker">Confirmed ledger</span><h3>Activity</h3></div>
-                </div>
-                <div class="toolbar hidden" id="account-toolbar">
-                    <label for="user-account" id="user-account-label">Account</label>
-                    <div class="tz-select" id="user-account-ui">
-                        <button type="button" id="user-account-btn" class="tz-select-btn" aria-haspopup="listbox" aria-expanded="false">
-                            <span id="user-account-btn-label">All accounts</span>
-                            <span class="tz-caret" aria-hidden="true"></span>
-                        </button>
-                        <div id="user-account-menu" class="tz-select-menu hidden" role="listbox" aria-label="Account options"></div>
-                    </div>
-                    <select id="user-account" class="sr-only-select" aria-labelledby="user-account-label"></select>
                 </div>
                 <div id="user-empty" class="empty-state" aria-live="polite">
                     <div class="empty-icon" aria-hidden="false">&#128196;</div>
@@ -387,13 +392,13 @@
                 </div>
                 <div class="card admin-commands-card">
                     <div class="admin-card-heading"><div><h3>Bot Commands</h3><p>Manual maintenance actions</p></div></div>
-                    <div class="admin-panel">
-                        <div class="toolbar">
-                            <button class="btn warning" data-cmd="sell-all-now">sell-all-now</button>
-                            <button class="btn" data-cmd="redeem-yesterday">redeem-yesterday</button>
-                            <button class="btn" id="refresh-stats-btn" title="Force-refresh totals shown on About page">refresh-stats</button>
+                        <div class="admin-panel">
+                            <div class="toolbar">
+                            <button class="btn" id="pause-after-cycle-btn">Pause After Today</button>
+                            <button class="btn" id="resume-trading-btn">Resume Trading Tomorrow</button>
+                            <button class="btn" id="refresh-stats-btn" title="Force-refresh totals shown on About page">Refresh Stats</button>
+                            </div>
                         </div>
-                    </div>
                 </div>
             </div>
             <div class="admin-operations-grid">
@@ -430,13 +435,13 @@
 
     <!-- Dialogs -->
     <dialog id="dlg-auth">
-    <form method="dialog" class="dialog-card" id="auth-form" autocomplete="on">
-            <h3 id="auth-title">Sign In</h3>
+    <form class="dialog-card" id="auth-form" autocomplete="on" name="signup">
+            <h3 id="auth-title">Sign Up</h3>
             <label for="auth-username">Username</label>
-            <input type="text" id="auth-username" name="username" required autocomplete="username" />
+            <input type="text" id="auth-username" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false" aria-label="Username" />
             <label for="auth-password">Password</label>
             <div class="field-with-eye">
-                <input type="password" id="auth-password" name="password" required maxlength="20" pattern="(?=.*[A-Za-z])(?=.*\\d).{10,20}" autocomplete="current-password" />
+                <input type="password" id="auth-password" name="password" required maxlength="20" pattern="(?=.*[A-Za-z])(?=.*\\d).{10,20}" autocomplete="new-password" aria-label="Password" />
                 <button id="auth-password-toggle" type="button" class="icon-btn eye-btn" title="Show password" aria-label="Show password">
                     <svg class="eye-icon eye-open" viewBox="0 0 24 24" aria-hidden="true">
                         <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7-10.5-7-10.5-7Z"></path>
@@ -457,7 +462,7 @@
             </ul>
             <div class="row space">
         <button class="btn" type="button" id="auth-cancel">Cancel</button>
-                <button class="btn primary" id="auth-submit" value="default">Submit</button>
+                <button class="btn primary" id="auth-submit" type="submit">Submit</button>
             </div>
             <p class="hint" id="auth-hint"></p>
         </form>
@@ -572,7 +577,7 @@
     <!-- Toasts -->
     <div id="toast-root" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-    <script src="/static/app.js?v=20260716-modern-workspace-r31"></script>
+    <script src="/static/app.js?v=20260726-live-market-r44"></script>
 
     <!-- Site Footer (at end of body for sticky-bottom layout) -->
     <footer class="site-footer" role="contentinfo">

@@ -3,7 +3,7 @@ from fastapi import FastAPI, Depends, HTTPException, status, Request, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, RedirectResponse
 from starlette.middleware.gzip import GZipMiddleware
 from passlib.context import CryptContext
 from pydantic import BaseModel
@@ -23,6 +23,7 @@ import threading
 import time
 import csv
 import io
+import math
 import requests  # Polymarket data API
 from eth_account import Account  # derive public address from private key
 from eth_utils import to_checksum_address
@@ -38,6 +39,15 @@ if sys.platform.startswith("win"):
 SERVER_DIR = Path(__file__).resolve().parent
 
 def _find_module_root(module_file: str) -> Optional[Path]:
+    configured_root = os.environ.get("VOLARITHM_BACKEND_ROOT", "").strip()
+    if configured_root:
+        candidate = Path(configured_root).expanduser().resolve()
+        if (candidate / module_file).is_file():
+            return candidate
+        raise RuntimeError(
+            "VOLARITHM_BACKEND_ROOT does not point to a backend checkout "
+            f"containing {module_file}"
+        )
     for base in [SERVER_DIR, *SERVER_DIR.parents]:
         direct = base / module_file
         if direct.is_file():
@@ -51,7 +61,8 @@ MODULE_ROOT = _find_module_root("settings.py") or _find_module_root("time_utils.
 if MODULE_ROOT and str(MODULE_ROOT) not in sys.path:
     sys.path.insert(0, str(MODULE_ROOT))
 from settings import get_default_stake  # type: ignore
-from time_utils import now_et, today_noon_et, ET  # type: ignore
+from time_utils import now_et, today_noon_et, ET, coinbase_spot_price  # type: ignore
+from price_feeds import btc_price_near, btc_spot_price_binance  # type: ignore
 from market_trading import resolve_bitcoin_updown_token_ids_for_date  # type: ignore
 from market_trading import clob_price  # reuse lightweight price helper (adjust if different source preferred)
 from market_trading import make_client  # validate session-key auth against CLOB
@@ -90,6 +101,7 @@ YAHOO_CRUMB_CACHE: Dict[str, Any] = {"crumb": None, "expires_at": 0.0}
 # Cache for /api/prices/current — new data points are recorded every 60s so
 # there is no benefit in hitting the CLOB API more often than that.
 _CURRENT_PRICES_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
+_BTC_CHANGE_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
 _CURRENT_PRICES_TTL = 55.0  # seconds
 
 
@@ -125,7 +137,7 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # Auth / security globals
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/login")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/login", auto_error=False)
 
 
 class User(BaseModel):
@@ -257,7 +269,7 @@ def _save_tokens_file(tokens: Dict[str, Dict[str, Any]]):
 
 # --- Realized PnL aggregation (replacement for older trade-log derived total profit) ---
 def calculate_fast_stats():
-    """Quick stats calculation using only local data (no API calls)"""
+    """Safe placeholder used while the full ledger calculation is unavailable."""
     try:
         users_cfg = _load_users()
         about_start_date = _about_stats_start_date(users_cfg)
@@ -265,31 +277,14 @@ def calculate_fast_stats():
         
         user_count = _about_public_user_count(users_cfg)
         
-        # Get base profit from balance history
-        base_val = 10.36  # Default
-        try:
-            balance_history_path = BASE / "state" / "balance_history.json"
-            if balance_history_path.exists():
-                with open(balance_history_path, 'r') as f:
-                    balance_history = json.load(f)
-                base_val = balance_history.get('starting_balances', {}).get('Founders', {}).get('transferred_profit_from_previous_account', 10.36)
-        except Exception:
-            pass
-        
-        # Use config adjustment if available
-        profile_adjustment = float(users_cfg.get('_bot_config', {}).get('profile_pnl_adjustment', 0.0))
-        
-        # Rough estimate: ledger-based realized + adjustment + base
-        # (This will be refined by the full calculation in background)
-        estimated_total = profile_adjustment + base_val
-        
         return {
             "days_running": days_running,
             "users": user_count,
-            "realized_profit": "$0.00",  # Will be updated by full calculation
-            "total_profit": f"${profile_adjustment:.2f}",
-            "base_profit": f"${base_val:.2f}",
-            "total_profit_with_base": f"${estimated_total:.2f}",
+            "realized_profit": "$0.00",
+            "holdings_value": "$0.00",
+            "total_profit": "$0.00",
+            "base_profit": "$0.00",
+            "total_profit_with_base": "$0.00",
             "accounts": [],
             "_fast_mode": True
         }
@@ -299,287 +294,211 @@ def calculate_fast_stats():
             "users": 1,
             "realized_profit": "$0.00",
             "total_profit": "$0.00", 
-            "base_profit": "$10.36",
-            "total_profit_with_base": "$10.36",
+            "base_profit": "$0.00",
+            "total_profit_with_base": "$0.00",
             "accounts": [],
             "_fast_mode": True
         }
 
-def calculate_fresh_stats():
-    """Comprehensive stats calculation using Polymarket APIs for current data"""
-    # Load base profit from balance_history.json instead of hardcoded value
-    def _get_base_profit():
+def _cash_value(record: dict) -> float:
+    """Return the confirmed cash amount recorded for a buy or sell."""
+    for key in ("usd", "confirmedUsd", "amount", "value", "proceeds", "payout"):
         try:
-            from pathlib import Path
-            balance_history_path = Path(__file__).parent.parent / "state" / "balance_history.json"
-            if balance_history_path.exists():
-                with open(balance_history_path, 'r') as f:
-                    balance_history = json.load(f)
-                base_profit = balance_history.get('starting_balances', {}).get('Founders', {}).get('transferred_profit_from_previous_account', 0.0)
-                print(f"  Loaded base profit from balance_history.json: ${base_profit:.2f}")
-                return base_profit
-            else:
-                # Fallback to environment variable if file doesn't exist
-                base_profit = float(os.environ.get("ORIGINAL_ACCOUNT_PROFIT_BASE", "10.36"))
-                print(f"  Using fallback base profit: ${base_profit:.2f}")
-                return base_profit
-        except Exception as e:
-            print(f"  Error loading base profit, using fallback: {e}")
-            return float(os.environ.get("ORIGINAL_ACCOUNT_PROFIT_BASE", "10.36"))
-    
-    ORIGINAL_BASE = _get_base_profit()
-    from datetime import datetime
-
-    def _collect_accounts():
-        users = _load_users()
-        return users.get('_trading_config', {}).get('accounts', []), users
-
-    def _addr(acct: dict):
-        # For Polymarket PnL queries, use the main wallet (derived from private key) first
-        # because that's what shows up in the Polymarket profile
-        pk = _decrypt_session_key(acct.get('private_key'))
-        if isinstance(pk, str) and pk.startswith('0x') and len(pk) >= 66 and 'REPLACE_WITH_TEST' not in pk:
-            try:
-                return Account.from_key(pk).address
-            except Exception:
-                pass
-        # Fallback to proxy_wallet or address
-        for key in ("proxy_wallet", "address"):
-            v = acct.get(key)
-            if isinstance(v, str) and v.startswith('0x') and len(v) == 42:
-                return v
-        return None
-
-    def _polymarket_total_pnl(address: str, private_key: str = None) -> dict:
-        """Get PnL from Polymarket using balance_checker functions"""
-        try:
-            from balance_checker import get_polymarket_account_stats_authenticated, get_polymarket_account_stats
-            if private_key and private_key.startswith('0x') and 'REPLACE_WITH_TEST' not in private_key:
-                stats = get_polymarket_account_stats_authenticated(address, private_key)
-            else:
-                stats = get_polymarket_account_stats(address)
-            
-            # Extract PnL data - use total_pnl if available (includes unrealized), otherwise fall back to realized
-            realized_pnl = float(stats.get('realized_pnl', 0.0))
-            total_pnl = float(stats.get('total_pnl', realized_pnl))  # New field with unrealized included
-            unrealized_pnl = float(stats.get('unrealized_pnl', 0.0))
-            portfolio_value = float(stats.get('total_portfolio_value', 0.0))
-            
-            return {
-                "address": address,
-                "realized": realized_pnl,
-                "unrealized": unrealized_pnl,
-                "total": total_pnl,  # This now includes both realized and unrealized
-                "holdings_value": portfolio_value,
-                "raw_stats": stats,
-            }
-        except Exception as e:
-            print(f"Error getting Polymarket stats for {address}: {e}")
-            return {
-                "address": address,
-                "realized": 0.0,
-                "unrealized": 0.0,
-                "total": 0.0,
-                "holdings_value": 0.0,
-                "error": str(e),
-            }
-
+            value = float(record.get(key))
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            return value
     try:
-        # Days running and start window from bot config
+        return max(0.0, float(record.get("size") or 0.0) * float(record.get("price") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _ledger_cash_pnl(records: List[dict], start_date: date) -> dict:
+    """Calculate P&L from confirmed money out, money in, and known redemptions."""
+    bought = sold = redeemed = 0.0
+    trades = 0
+    for record in records:
+        try:
+            record_date = datetime.fromisoformat(str(record.get("ts"))).date()
+        except (TypeError, ValueError):
+            continue
+        if record_date < start_date:
+            continue
+        event = str(record.get("event") or "").upper()
+        value = _cash_value(record)
+        if event.startswith("BUY_"):
+            bought += value
+            trades += 1
+        elif event.startswith("SELL_"):
+            sold += value
+            trades += 1
+        elif event == "REDEEM" and value > 0:
+            redeemed += value
+    return {
+        "bought": bought,
+        "sold": sold,
+        "redeemed": redeemed,
+        "cash_pnl": sold + redeemed - bought,
+        "trades": trades,
+    }
+
+
+def _closed_calendar_cash_pnl(records: List[dict], cutoff: date) -> dict:
+    """Cash P&L strictly before ``cutoff``; excludes today's open trades."""
+    closed = []
+    for record in records:
+        try:
+            recorded_at = datetime.fromisoformat(str(record.get("ts") or "").replace("Z", "+00:00"))
+            if recorded_at.tzinfo is None:
+                recorded_at = ET.localize(recorded_at)
+            recorded_on = recorded_at.astimezone(ET).date()
+        except (TypeError, ValueError):
+            continue
+        if recorded_on < cutoff:
+            closed.append(record)
+    return _ledger_cash_pnl(closed, date.min)
+
+
+def _whole_share_value(positions: List[dict]) -> float:
+    """Mark only complete shares; fractional dust contributes no public P&L value."""
+    value = 0.0
+    for position in positions:
+        try:
+            size = max(0.0, float(position.get("size") or 0.0))
+        except (TypeError, ValueError):
+            continue
+        complete_shares = math.floor(size + 1e-9)
+        if complete_shares <= 0:
+            continue
+        price = None
+        for key in ("curPrice", "currentPrice", "price"):
+            try:
+                candidate = float(position.get(key))
+            except (TypeError, ValueError):
+                continue
+            if candidate >= 0:
+                price = candidate
+                break
+        if price is None and size > 0:
+            try:
+                price = max(0.0, float(position.get("currentValue") or 0.0) / size)
+            except (TypeError, ValueError):
+                price = 0.0
+        value += complete_shares * float(price or 0.0)
+    return value
+
+
+def _account_position_addresses(account: dict) -> List[str]:
+    candidates = [
+        account.get("deposit_wallet"),
+        account.get("deposit_wallet_address"),
+        account.get("safe_address"),
+        account.get("proxy_wallet"),
+        account.get("funder"),
+        account.get("wallet_owner"),
+        account.get("address"),
+    ]
+    private_key = _decrypt_session_key(account.get("private_key"))
+    if isinstance(private_key, str) and private_key.startswith("0x"):
+        try:
+            candidates.append(Account.from_key(private_key).address)
+        except Exception:
+            pass
+    addresses = []
+    seen = set()
+    for candidate in candidates:
+        text = str(candidate or "").strip()
+        if not ETH_ADDR_RE.match(text) or text.lower() in seen:
+            continue
+        seen.add(text.lower())
+        addresses.append(text)
+    return addresses
+
+
+def _fetch_positions(address: str) -> List[dict]:
+    response = requests.get(
+        "https://data-api.polymarket.com/positions",
+        params={"user": address, "limit": 500, "sizeThreshold": 0},
+        headers={"User-Agent": "Volarithm/1.0"},
+        timeout=12,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data if isinstance(data, list) else []
+
+
+def calculate_fresh_stats():
+    """Calculate public P&L from confirmed cash flow plus complete-share value."""
+    try:
         users_cfg = _load_users()
         about_start_date = _about_stats_start_date(users_cfg)
-        days_running = (datetime.utcnow().date() - about_start_date).days + 1
-
-        # Resetting the public counter must not discard older realized PnL.
-        ledger_start_raw = users_cfg.get('_bot_config', {}).get('start_date', '2025-08-28')
+        days_running = max(0, (datetime.utcnow().date() - about_start_date).days + 1)
+        start_raw = users_cfg.get("_bot_config", {}).get("start_date")
         try:
-            ledger_start_date = datetime.strptime(ledger_start_raw, '%Y-%m-%d').date()
-        except Exception:
+            ledger_start_date = datetime.strptime(str(start_raw), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
             ledger_start_date = about_start_date
 
-        # Ledger PnL still covers the strategy's original accounting window.
-        accounts_cfg, users = _collect_accounts()
-        user_count = _about_public_user_count(users)
-        agg_realized = 0.0
+        accounts_cfg = users_cfg.get("_trading_config", {}).get("accounts", [])
         details = []
-        any_ledger = False
+        total_cash_pnl = 0.0
+        total_holdings_value = 0.0
+        queried_addresses = set()
 
-        def _acct_name(acct: dict) -> str:
-            name = str(acct.get('name') or '').strip()
-            if not name:
-                # Derive from address tail as fallback
-                a = _addr(acct) or 'acct'
-                return f"acct_{a[-6:]}"
-            return name
-
-        for acct in accounts_cfg:
-            if not _is_account_enabled(acct):
+        for account in accounts_cfg:
+            if not _is_account_enabled(account):
                 continue
-            name = _acct_name(acct)
+            name = str(account.get("name") or "").strip() or "Unknown"
             ledger = STATE / name / "trades.jsonl"
-            buys = sells = 0.0
-            count = 0
-            if ledger.exists():
-                any_ledger = True
-                recs = _read_jsonl(ledger, limit=50000)
-                for r in recs:
-                    ts = r.get("ts")
-                    try:
-                        d = datetime.fromisoformat(ts).date() if ts else None
-                    except Exception:
-                        d = None
-                    if d and d < ledger_start_date:
-                        continue
-                    ev = str(r.get("event") or "").upper()
-                    px = float(r.get("price") or 0.0)
-                    sz = float(r.get("size") or 0.0)
-                    if ev.startswith("BUY_"):
-                        buys += px * sz
-                        count += 1
-                    elif ev.startswith("SELL_"):
-                        sells += px * sz
-                        count += 1
-                    elif ev == "REDEEM":
-                        # If ledger includes explicit redemption value, treat as sell of sz at $1
-                        if sz > 0 and px == 0.0:
-                            sells += 1.0 * sz
-                            count += 1
-            realized = sells - buys
-            agg_realized += realized
+            cash = _ledger_cash_pnl(_read_jsonl(ledger, limit=50000), ledger_start_date)
+            holdings_value = 0.0
+            for address in _account_position_addresses(account):
+                key = address.lower()
+                if key in queried_addresses:
+                    continue
+                queried_addresses.add(key)
+                try:
+                    holdings_value += _whole_share_value(_fetch_positions(address))
+                except Exception as exc:
+                    print(f"Could not value positions for {name} ({address}): {exc}")
+
+            total_cash_pnl += cash["cash_pnl"]
+            total_holdings_value += holdings_value
             details.append({
                 "account": name,
-                "realized": round(realized, 2),
-                "trades": count,
+                "bought": round(cash["bought"], 2),
+                "sold": round(cash["sold"], 2),
+                "redeemed": round(cash["redeemed"], 2),
+                "whole_share_value": round(holdings_value, 2),
+                "profit": round(cash["cash_pnl"] + holdings_value, 2),
+                "trades": cash["trades"],
             })
 
-        # Also compute Data API PnL per account to match Polymarket profile (cashPnl / realizedPnl)
-        from balance_checker import get_data_api_positions_pnl  # type: ignore
-        data_api_cash = 0.0
-        data_api_realized = 0.0
-        for acct in accounts_cfg:
-            if not _is_account_enabled(acct):
-                continue
-            # Query both main wallet (from private key) and proxy wallet if different
-            addresses = []
-            
-            # Main wallet (what shows in Polymarket profile)
-            pk = _decrypt_session_key(acct.get('private_key'))
-            if isinstance(pk, str) and pk.startswith('0x') and 'REPLACE_WITH_TEST' not in pk:
-                try:
-                    main_addr = Account.from_key(pk).address
-                    addresses.append(main_addr)
-                except Exception:
-                    pass
-            
-            # Proxy wallet (if different from main)
-            proxy_addr = acct.get('proxy_wallet')
-            if proxy_addr and proxy_addr not in addresses:
-                addresses.append(proxy_addr)
-            
-            # Regular address field (if different from above)
-            reg_addr = acct.get('address')
-            if reg_addr and reg_addr not in addresses:
-                addresses.append(reg_addr)
-            
-            # Sum PnL across all addresses for this account
-            for addr in addresses:
-                if not addr:
-                    continue
-                dp = get_data_api_positions_pnl(addr)
-                data_api_cash += float(dp.get('cash_pnl', 0.0) or 0.0)
-                data_api_realized += float(dp.get('realized_pnl', 0.0) or 0.0)
-
-        # Additionally compute CLOB public realized PnL (all-time) as a more available fallback
-        from balance_checker import get_polymarket_account_stats  # type: ignore
-        clob_realized_sum = 0.0
-        for acct in accounts_cfg:
-            if not _is_account_enabled(acct):
-                continue
-            # Use same multi-address logic for CLOB API
-            addresses = []
-            pk = _decrypt_session_key(acct.get('private_key'))
-            if isinstance(pk, str) and pk.startswith('0x') and 'REPLACE_WITH_TEST' not in pk:
-                try:
-                    main_addr = Account.from_key(pk).address
-                    addresses.append(main_addr)
-                except Exception:
-                    pass
-            proxy_addr = acct.get('proxy_wallet')
-            if proxy_addr and proxy_addr not in addresses:
-                addresses.append(proxy_addr)
-            reg_addr = acct.get('address')
-            if reg_addr and reg_addr not in addresses:
-                addresses.append(reg_addr)
-            
-            for addr in addresses:
-                if not addr:
-                    continue
-                try:
-                    stats = get_polymarket_account_stats(addr)
-                    clob_realized_sum += float(stats.get('realized_pnl', 0.0) or 0.0)
-                except Exception:
-                    continue
-
-        # Soft fallback: if no ledger present at all, use Polymarket realized (may include pre-bot history)
-        if not any_ledger:
-            agg_unrealized = 0.0
-            details = []
-            seen = set()
-            for acct in accounts_cfg:
-                if not _is_account_enabled(acct):
-                    continue
-                addr = _addr(acct)
-                if not addr or addr.lower() in seen:
-                    continue
-                seen.add(addr.lower())
-                pk = _decrypt_session_key(acct.get('private_key'))
-                pnl = _polymarket_total_pnl(addr, pk)
-                r = float(pnl.get("realized", 0.0) or 0.0)
-                u = float(pnl.get("unrealized", 0.0) or 0.0)
-                agg_realized += r
-                agg_unrealized += u
-                details.append({
-                    "address": addr,
-                    "realized": round(r, 2),
-                    "unrealized": round(u, 2),
-                    "total": round(r, 2),
-                    "error": pnl.get("error")
-                })
-
-        # Display strategy:
-        # - realized_profit: our ledger-since-start realized (agg_realized)  
-        # - total_profit: live API/ledger PnL plus any configured calibration adjustment
-        # - total_profit_with_base: total_profit + base carryover
-        
-        # Manual adjustment for profile matching (this should match what user sees on Polymarket profile)
-        profile_adjustment = float(users_cfg.get('_bot_config', {}).get('profile_pnl_adjustment', 0.0))
-        if profile_adjustment == 0.0:
-            profile_adjustment = float(os.environ.get("PROFILE_PNL_ADJUSTMENT", "0.0"))
-        
-        live_total = (
-            data_api_cash if abs(data_api_cash) > 1e-9 else (
-                clob_realized_sum if abs(clob_realized_sum) > 1e-9 else agg_realized
-            )
-        )
-        final_total = live_total + profile_adjustment
-        
-        with_base = final_total + ORIGINAL_BASE
+        total_profit = total_cash_pnl + total_holdings_value
         return {
             "days_running": days_running,
-            "users": user_count,
-            "realized_profit": f"${agg_realized:.2f}",
-            "total_profit": f"${final_total:.2f}",
-            "base_profit": f"${ORIGINAL_BASE:.2f}",
-            "total_profit_with_base": f"${with_base:.2f}",
+            "users": _about_public_user_count(users_cfg),
+            "realized_profit": f"${total_cash_pnl:.2f}",
+            "holdings_value": f"${total_holdings_value:.2f}",
+            "total_profit": f"${total_profit:.2f}",
+            # Kept for older clients, but no historical base or manual adjustment is added.
+            "total_profit_with_base": f"${total_profit:.2f}",
+            "base_profit": "$0.00",
             "accounts": details,
         }
-    except Exception:
+    except Exception as exc:
+        print(f"Error calculating public stats: {exc}")
         return {
             "days_running": 0,
             "users": 0,
             "realized_profit": "$0.00",
-            "base_profit": f"${ORIGINAL_BASE:.2f}",
-            "total_profit": f"${ORIGINAL_BASE:.2f}"
+            "holdings_value": "$0.00",
+            "total_profit": "$0.00",
+            "total_profit_with_base": "$0.00",
+            "base_profit": "$0.00",
+            "accounts": [],
         }
 
 def _load_bot_status() -> dict:
@@ -620,6 +539,89 @@ def _shutdown_bot(admin_username: str):
     _save_bot_status(status)
 
 
+def _load_control_data() -> dict:
+    try:
+        if CONTROL_PATH.exists():
+            with open(CONTROL_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+                return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_control_data(data: dict) -> None:
+    with open(CONTROL_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def _pause_after_current_cycle(admin_username: str) -> int:
+    """Keep the already-loaded live cycle running, but disable future cycles.
+
+    The bot reloads account configuration before its next daily cycle.  Changing
+    the persisted admin permission therefore lets any active cycle finish while
+    preventing every subsequent cycle until an admin explicitly resumes it.
+    """
+    db = _load_users()
+    accounts = _trading_accounts_ref(db)
+    control = _load_control_data()
+    saved_states = control.get("paused_account_admin_states")
+    if not isinstance(saved_states, dict):
+        saved_states = {}
+
+    affected = 0
+    for acct in accounts:
+        if not isinstance(acct, dict):
+            continue
+        name = str(acct.get("name") or "").strip()
+        if not name:
+            continue
+        _sync_account_enable_flags(acct)
+        if name not in saved_states:
+            saved_states[name] = bool(acct.get("admin_enabled", False))
+        acct["admin_enabled"] = False
+        _sync_account_enable_flags(acct)
+        affected += 1
+
+    _save_users(db)
+    control.update({
+        "pause_after_current_cycle": True,
+        "paused_account_admin_states": saved_states,
+        "pause_requested_by": admin_username,
+        "pause_requested_at": _utc_now_iso(),
+    })
+    _save_control_data(control)
+    return affected
+
+
+def _resume_scheduled_trading() -> int:
+    """Restore the admin-enable state saved by a scheduled global pause."""
+    control = _load_control_data()
+    saved_states = control.get("paused_account_admin_states")
+    if not isinstance(saved_states, dict):
+        saved_states = {}
+
+    db = _load_users()
+    restored = 0
+    for acct in _trading_accounts_ref(db):
+        if not isinstance(acct, dict):
+            continue
+        name = str(acct.get("name") or "").strip()
+        if name not in saved_states:
+            continue
+        acct["admin_enabled"] = bool(saved_states[name])
+        _sync_account_enable_flags(acct)
+        restored += 1
+
+    _save_users(db)
+    control.pop("paused_account_admin_states", None)
+    control.pop("pause_requested_by", None)
+    control.pop("pause_requested_at", None)
+    control["pause_after_current_cycle"] = False
+    _save_control_data(control)
+    return restored
+
+
 def _load_users() -> dict:
     if USERS_DB_PATH.exists():
         try:
@@ -655,14 +657,15 @@ def get_public_stats():
         
     except Exception as e:
         print(f"Error in get_public_stats: {e}")
-        # Return hardcoded fallback that matches HTML
+        # Never invent profit when the accounting calculation is unavailable.
         return {
-            'days_running': 14,
-            'users': 6,
+            'days_running': 0,
+            'users': 0,
             'realized_profit': '$0.00',
-            'total_profit': '$2.36',
-            'base_profit': '$10.36',
-            'total_profit_with_base': '$12.72'
+            'holdings_value': '$0.00',
+            'total_profit': '$0.00',
+            'base_profit': '$0.00',
+            'total_profit_with_base': '$0.00'
         }
 
 def _update_stats_cache_background():
@@ -1305,7 +1308,8 @@ def hash_password(plain) -> str:
     return pwd_context.hash(plain)
 
 
-def get_current_user(token: str = Depends(oauth2_scheme)) -> User:
+def get_current_user(request: Request, token: Optional[str] = Depends(oauth2_scheme)) -> User:
+    token = token or request.cookies.get("volarithm_session")
     info = TOKENS.get(token)
     if not info:
         # Fallback to on-disk tokens (survive server restarts)
@@ -1385,24 +1389,56 @@ def signup(new_user: UserCreate):
     return {"ok": True}
 
 
+@app.post("/login")
 @app.post("/api/login")
-def login(form: OAuth2PasswordRequestForm = Depends()):
+def login(request: Request, response: Response, form: OAuth2PasswordRequestForm = Depends()):
     print(f"[DEBUG] Login attempt for username: {form.username}")
     db = _load_users()
     row = db.get(form.username)
     print(f"[DEBUG] User found in database: {bool(row)}")
     if not row or not verify_password(form.password, row.get("password", "")):
         print(f"[DEBUG] Login failed - invalid credentials")
+        error_to = str(request.query_params.get("error_to") or "").strip()
+        if error_to.startswith("/") and not error_to.startswith("//"):
+            separator = "&" if "?" in error_to else "?"
+            return RedirectResponse(url=f"{error_to}{separator}error=1", status_code=303)
         raise HTTPException(status_code=400, detail="Invalid credentials")
     token = secrets.token_urlsafe(32)
     TOKENS[token] = {
         "username": form.username,
         "is_admin": bool(row.get("is_admin", False)),
-        "exp": datetime.utcnow() + timedelta(hours=12),
+        "exp": datetime.utcnow() + timedelta(days=30),
     }
     _save_tokens_file(TOKENS)
     print(f"[DEBUG] Login successful, token created: {token[:10]}...")
+    cookie_options = {
+        "key": "volarithm_session",
+        "value": token,
+        "max_age": 60 * 60 * 24 * 30,
+        "httponly": True,
+        "secure": True,
+        "samesite": "lax",
+        "path": "/",
+    }
+    redirect_to = str(request.query_params.get("redirect_to") or "").strip()
+    if redirect_to.startswith("/") and not redirect_to.startswith("//"):
+        redirect = RedirectResponse(url=redirect_to, status_code=303)
+        redirect.set_cookie(**cookie_options)
+        return redirect
+    response.set_cookie(
+        **cookie_options,
+    )
     return {"access_token": token, "token_type": "bearer"}
+
+
+@app.post("/api/logout")
+def logout(response: Response, request: Request, token: Optional[str] = Depends(oauth2_scheme)):
+    session_token = token or request.cookies.get("volarithm_session")
+    if session_token and session_token in TOKENS:
+        TOKENS.pop(session_token, None)
+        _save_tokens_file(TOKENS)
+    response.delete_cookie(key="volarithm_session", path="/", secure=True, httponly=True, samesite="lax")
+    return {"ok": True}
 
 
 @app.get("/api/me")
@@ -2693,24 +2729,33 @@ def list_accounts(user: User = Depends(get_current_user)):
     if not user.is_admin:
         return {"accounts": [user.username] if (STATE / user.username).exists() or True else []}
 
+    excluded = {"chart_cache", "performance_audit"}
     names = set()
+    db = {}
     # Folders under state
     for d in STATE.iterdir():
         if not d.is_dir():
             continue
         name = d.name
-        if name.lower() in {"chart_cache"} or name.startswith(".") or name.startswith("_"):
+        if name.lower() in excluded or name.startswith(".") or name.startswith("_"):
             continue
         names.add(name)
     # Usernames from users.json (even if no folder yet)
     try:
         db = _load_users()
         for uname in db.keys():
-            if isinstance(uname, str) and uname and not uname.startswith("_"):
+            if isinstance(uname, str) and uname and not uname.startswith("_") and uname.lower() not in excluded:
                 names.add(uname)
     except Exception:
         pass
-    accounts = sorted(names, key=lambda s: s.lower())
+    configured = _trading_accounts_ref(db) if isinstance(db, dict) else []
+    configured_names = [
+        str(acct.get("name") or "").strip()
+        for acct in sorted(configured, key=lambda acct: int((acct or {}).get("priority", 0) or 0), reverse=True)
+        if isinstance(acct, dict)
+    ]
+    accounts = [name for name in configured_names if name in names]
+    accounts.extend(sorted(names - set(accounts), key=lambda s: s.lower()))
     return {"accounts": accounts}
 
 
@@ -2830,10 +2875,60 @@ async def polymarket_chart_image(slug: Optional[str] = None, w: int = 1000, h: i
 
 
 @app.get("/api/active-market")
-def active_market():
-    d = _active_market_date()
+def active_market(date: Optional[str] = None, user: User = Depends(get_current_user)):
+    active_date = _active_market_date()
+    if date:
+        try:
+            d = datetime.fromisoformat(date).date()
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
+        if d > active_date:
+            raise HTTPException(status_code=400, detail="Future market dates are unavailable")
+    else:
+        d = active_date
     up_id, dn_id, market = _resolve_market_for_date(d)
-    return {"date": d.isoformat(), "up_id": up_id, "down_id": dn_id, "market": market}
+    return {
+        "date": d.isoformat(),
+        "active_date": active_date.isoformat(),
+        "up_id": up_id,
+        "down_id": dn_id,
+        "market": market,
+        "is_active": d == active_date,
+    }
+
+
+@app.get("/api/market/btc-change")
+def market_btc_change(user: User = Depends(get_current_user)):
+    """BTC/USD movement since the current daily market opened at noon ET."""
+    now = time.time()
+    cached = _BTC_CHANGE_CACHE.get("data")
+    if cached is not None and now - float(_BTC_CHANGE_CACHE.get("ts") or 0.0) < 30:
+        return cached
+
+    market_date = _active_market_date()
+    market_start, _ = _market_window_utc_for_date(datetime.combine(market_date, datetime.min.time()))
+    start_price = current_price = None
+    try:
+        start_price = float(btc_price_near(market_start))
+    except Exception:
+        pass
+    try:
+        current_price = float(btc_spot_price_binance())
+    except Exception:
+        try:
+            current_price = float(coinbase_spot_price())
+        except Exception:
+            pass
+
+    result = {
+        "market_date": market_date.isoformat(),
+        "start": start_price,
+        "current": current_price,
+        "change": (current_price - start_price) if start_price is not None and current_price is not None else None,
+    }
+    _BTC_CHANGE_CACHE["data"] = result
+    _BTC_CHANGE_CACHE["ts"] = now
+    return result
 
 
 @app.get("/api/yahoo/prediction-market")
@@ -3313,7 +3408,15 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
             if target_priv and target_priv.startswith('0x') and 'REPLACE_WITH_TEST' not in target_priv:
                 try:
                     from balance_checker import get_polymarket_account_stats_authenticated
-                    auth_stats = get_polymarket_account_stats_authenticated(address, target_priv)
+                    # A configured deposit wallet is the CLOB funder and uses
+                    # POLY_1271 (signature type 3), even though its owner
+                    # signs with an ordinary EOA private key.
+                    auth_stats = get_polymarket_account_stats_authenticated(
+                        address,
+                        target_priv,
+                        funder=deposit_address or eoa_address,
+                        signature_type=3 if deposit_address else 0,
+                    )
                     if auth_stats.get('api_success', False):
                         realized = float(auth_stats.get('realized_pnl', 0.0) or 0.0)
                         total_pnl = float(auth_stats.get('total_pnl', realized) or 0.0)
@@ -3353,6 +3456,16 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
         current_stake = None
     if current_stake is None and usdc_balance is not None:
         current_stake = max(1.0, float(usdc_balance) * 0.15)
+    # The Home "Total Profit" status is a settled figure.  Polymarket's live
+    # P&L includes today’s open buys and marked positions, so derive this value
+    # from confirmed ledger cash flow before today's ET calendar date instead.
+    closed_cash = _closed_calendar_cash_pnl(
+        _read_jsonl(ledger, limit=50000),
+        now_et().astimezone(ET).date(),
+    )
+    realized = closed_cash["cash_pnl"]
+    unrealized = 0.0
+    total_pnl = realized
     total_profit = total_pnl + base_profit
     display_safe_balance = usdc_balance if usdc_balance is not None else holdings_value
     db = _load_users()
@@ -3376,6 +3489,7 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
         "eoa_address": eoa_address,
         "deposit_address": deposit_address,
         "current_stake": current_stake,
+        "current_position_cost": cost["UP"]["usd_cost"] + cost["DOWN"]["usd_cost"],
         "current_position_value": up_val + dn_val,
         "safe_balance_source": "combined_polygon_collateral" if usdc_balance is not None else "polymarket_holdings",
         "safe_usdc_tokens": usdc_breakdown,
@@ -3392,90 +3506,80 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
 
 
 @app.get("/api/history/daily")
-def daily_history(user: User = Depends(get_current_user)):
-    # Show previous days with actual cash flow P&L (money in vs money out per day)
+def daily_history(account: Optional[str] = None, user: User = Depends(get_current_user)):
+    """Return final calendar-day cash P&L from confirmed ledger entries.
+
+    Each account is summed independently before the results are combined.  The
+    current calendar day is intentionally excluded, and no redemption or cost
+    is guessed when the ledger did not record an actual cash amount.
+    """
     from collections import defaultdict
-    name = user.username if not user.is_admin else None
-    folders = [STATE / name] if name else [d for d in STATE.iterdir() if d.is_dir()]
-    
-    days = defaultdict(lambda: {"cash_out": 0.0, "cash_in": 0.0, "redemptions": 0.0, "trades": 0})
-    
-    for d in folders:
-        ledger = d / "trades.jsonl"
-        recs = _read_jsonl(ledger, limit=5000)
-        
-        for r in recs:
-            ev = str(r.get("event") or "").upper()
-            ts = r.get("ts")
-            sz = float(r.get("size") or 0.0)
-            px = float(r.get("price") or 0.0)
-            
+
+    requested = str(account or "").strip()
+    if not user.is_admin:
+        if requested and requested != user.username:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        folders = [STATE / user.username]
+    elif requested and requested != "*":
+        folders = [STATE / requested]
+    else:
+        folders = [
+            folder for folder in STATE.iterdir()
+            if folder.is_dir() and folder.name.lower() != "chart_cache"
+            and not folder.name.startswith((".", "_"))
+        ]
+
+    by_day = defaultdict(lambda: {"bought": 0.0, "sold": 0.0, "redeemed": 0.0, "trades": 0, "accounts": set()})
+    today_et = now_et().astimezone(ET).date()
+
+    for folder in folders:
+        for record in _read_jsonl(folder / "trades.jsonl", limit=50000):
             try:
-                day = (datetime.fromisoformat(ts)).date().isoformat()
-            except Exception:
+                timestamp = datetime.fromisoformat(str(record.get("ts") or "").replace("Z", "+00:00"))
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                trade_day = timestamp.date()
+            except (TypeError, ValueError):
                 continue
-            
-            if ev.startswith("BUY_"):
-                # Money going out (cost)
-                days[day]["cash_out"] += sz * px
-                days[day]["trades"] += 1
-                
-            elif ev.startswith("SELL_"):
-                # Money coming in (revenue)
-                days[day]["cash_in"] += sz * px
-                days[day]["trades"] += 1
-                
-            elif ev == "REDEEM":
-                # For redemptions, we need to estimate the value
-                # Winning shares are worth $1 each, but we don't always have the exact count
-                # Look at recent position to estimate
-                index_set = r.get("indexSet")
-                if str(index_set) in ["1", "2"]:
-                    # This is a rough estimate - you might want to track this more precisely
-                    # For now, assume redemptions are worth about the same as recent buy amounts
-                    estimated_value = max(days[day]["cash_out"], 10.0)  # At least $10 estimated
-                    days[day]["redemptions"] += estimated_value
-    
-    # Calculate daily P&L percentages
-    out = []
-    for day, data in sorted(days.items(), reverse=True):  # Most recent first
-        if data["trades"] == 0:
+
+            # Today is still in progress. Daily P&L only represents complete,
+            # prior calendar days, regardless of the market's noon ET roll.
+            if trade_day >= today_et:
+                continue
+
+            event = str(record.get("event") or "").upper()
+            value = _cash_value(record)
+            data = by_day[trade_day.isoformat()]
+            if event.startswith("BUY_"):
+                data["bought"] += value
+                data["trades"] += 1
+                data["accounts"].add(folder.name)
+            elif event.startswith("SELL_"):
+                data["sold"] += value
+                data["trades"] += 1
+                data["accounts"].add(folder.name)
+            elif event == "REDEEM" and value > 0:
+                data["redeemed"] += value
+                data["accounts"].add(folder.name)
+
+    days = []
+    for day, data in sorted(by_day.items(), reverse=True):
+        if not data["trades"]:
             continue
-            
-        total_out = data["cash_out"]  # Money spent buying
-        total_in = data["cash_in"] + data["redemptions"]  # Money received from selling + redemptions
-        
-        if total_out > 0:
-            # Calculate P&L percentage: (money_in - money_out) / money_out * 100
-            pnl_pct = ((total_in - total_out) / total_out) * 100
-            
-            # If we have redemptions (winning), cap at 100% since that's doubling money
-            if data["redemptions"] > 0:
-                display_pnl = min(100.0, pnl_pct)
-            else:
-                # Normal trading P&L
-                display_pnl = pnl_pct
-                
-        elif total_in > 0 and total_out == 0:
-            # We got money but didn't spend any (selling positions from previous days)
-            # This should show as a loss since we're selling at lower prices
-            # Estimate that we originally paid about 10x what we're selling for
-            estimated_original_cost = total_in * 10  # Rough estimate
-            pnl_pct = ((total_in - estimated_original_cost) / estimated_original_cost) * 100
-            display_pnl = pnl_pct
-        else:
-            display_pnl = 0.0
-        
-        out.append({
+        cash_in = data["sold"] + data["redeemed"]
+        net = cash_in - data["bought"]
+        pnl_pct = (net / data["bought"] * 100.0) if data["bought"] > 0 else None
+        days.append({
             "date": day,
-            "pnl_pct": round(display_pnl, 2),
+            "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
             "trades": data["trades"],
-            "cash_out": round(total_out, 2),
-            "cash_in": round(total_in, 2),
-            "net": round(total_in - total_out, 2)
+            "accounts": len(data["accounts"]),
+            "cash_out": round(data["bought"], 2),
+            "cash_in": round(cash_in, 2),
+            "net": round(net, 2),
         })
-    
-    return {"days": out}
+
+    return {"days": days}
 
 
 @app.get("/api/stats/overview")
@@ -3522,18 +3626,11 @@ def get_control(user: User = Depends(require_admin)):
 
 @app.post("/api/control")
 def set_control(update: ControlUpdate, user: User = Depends(require_admin)):
-    cur = {}
-    if CONTROL_PATH.exists():
-        try:
-            with open(CONTROL_PATH, "r", encoding="utf-8") as f:
-                cur = json.load(f) or {}
-        except Exception:
-            cur = {}
+    cur = _load_control_data()
     data = cur.copy()
     for k, v in update.dict(exclude_none=True).items():
         data[k] = v
-    with open(CONTROL_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    _save_control_data(data)
     return {"ok": True, "control": data}
 
 
@@ -3554,6 +3651,26 @@ def get_bot_status(user: User = Depends(get_current_user)):
 def shutdown_bot(user: User = Depends(require_admin)):
     _shutdown_bot(user.username)
     return {"message": "Bot shutdown initiated", "shutdown_by": user.username}
+
+
+@app.post("/api/bot/pause-after-cycle")
+def pause_after_cycle(user: User = Depends(require_admin)):
+    affected = _pause_after_current_cycle(user.username)
+    return {
+        "ok": True,
+        "message": "Current cycle will finish; future trading is paused.",
+        "accounts_affected": affected,
+    }
+
+
+@app.post("/api/bot/resume-trading")
+def resume_trading(user: User = Depends(require_admin)):
+    restored = _resume_scheduled_trading()
+    return {
+        "ok": True,
+        "message": "Trading is enabled for the next market cycle.",
+        "accounts_restored": restored,
+    }
 
 
 @app.post("/api/bot/restart")
@@ -3600,12 +3717,20 @@ def stream_logs(request: Request, user: User = Depends(require_admin)):
 # --- Static files and landing ---
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
+_HTML_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+}
+
 
 @app.get("/", response_class=HTMLResponse)
 def root():
     index_path = WEB_DIR / "index.html"
     try:
-        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            index_path.read_text(encoding="utf-8"),
+            headers=_HTML_NO_STORE_HEADERS,
+        )
     except Exception:
         return HTMLResponse("<h1>Volarithm</h1>")
 
@@ -3618,9 +3743,24 @@ def root():
 def spa_paths():
     index_path = WEB_DIR / "index.html"
     try:
-        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            index_path.read_text(encoding="utf-8"),
+            headers=_HTML_NO_STORE_HEADERS,
+        )
     except Exception:
         return HTMLResponse("<h1>Volarithm</h1>")
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page():
+    login_path = WEB_DIR / "login.html"
+    try:
+        return HTMLResponse(
+            login_path.read_text(encoding="utf-8"),
+            headers=_HTML_NO_STORE_HEADERS,
+        )
+    except Exception:
+        return HTMLResponse("<h1>Sign In</h1>", status_code=500)
 
 
 @app.get("/{full_path:path}", response_class=HTMLResponse)
@@ -3630,14 +3770,38 @@ def spa_catch_all(full_path: str):
         raise HTTPException(status_code=404, detail="Not Found")
     index_path = WEB_DIR / "index.html"
     try:
-        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            index_path.read_text(encoding="utf-8"),
+            headers=_HTML_NO_STORE_HEADERS,
+        )
     except Exception:
         return HTMLResponse("<h1>Volarithm</h1>")
 
 
+def _server_bind_settings(environment: Optional[dict] = None) -> dict:
+    environment = os.environ if environment is None else environment
+    ssl_cert = environment.get("SSL_CERT_PATH")
+    ssl_key = environment.get("SSL_KEY_PATH")
+    use_https = bool(
+        ssl_cert
+        and ssl_key
+        and os.path.exists(str(ssl_cert))
+        and os.path.exists(str(ssl_key))
+    )
+    default_port = 443 if use_https else 80
+    return {
+        "host": environment.get("HOST", "0.0.0.0"),
+        "port": int(environment.get("PORT", str(default_port))),
+        "ssl_cert": ssl_cert if use_https else None,
+        "ssl_key": ssl_key if use_https else None,
+        "use_https": use_https,
+    }
+
+
 def main():
-    port = int(os.environ.get("PORT", "8000"))
-    host = os.environ.get("HOST", "0.0.0.0")
+    bind = _server_bind_settings()
+    port = bind["port"]
+    host = bind["host"]
     # Start background recorder thread before serving
     global _recorder_thread, _recorder_stop
     _recorder_stop.clear()
@@ -3645,11 +3809,9 @@ def main():
         _recorder_thread = threading.Thread(target=_price_recorder_loop, kwargs={"period_sec": 60.0}, daemon=True)
         _recorder_thread.start()
     try:
-        # Check for SSL certificate files
-        ssl_cert = os.environ.get("SSL_CERT_PATH")
-        ssl_key = os.environ.get("SSL_KEY_PATH")
-        
-        if ssl_cert and ssl_key and os.path.exists(ssl_cert) and os.path.exists(ssl_key):
+        ssl_cert = bind["ssl_cert"]
+        ssl_key = bind["ssl_key"]
+        if bind["use_https"]:
             print(f"Starting HTTPS server on https://{host}:{port}")
             uvicorn.run(
                 app,

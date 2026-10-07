@@ -6,17 +6,19 @@ let currentUsername = '';
 // Default to PST if not set
 let userTimezone = 'America/Los_Angeles';
 let marketLiveTimer = null;
-let marketRangePreference = 'MKT';
 const MARKET_LIVE_REFRESH_MS = 58000;
 const MARKET_SERIES_REFRESH_MS = 60000;
 let marketEmbedInFlight = false;
 let marketSeriesCache = null;
 let marketSeriesLastRefreshMs = 0;
+let dailyPnlRequestId = 0;
 let userStatsHasData = false;
 let userStatsLastRefreshMs = 0;
 let userStatsAccountName = null;
 let userStatsRequestId = 0;
 const USER_STATS_CACHE_MS = 15000;
+let sessionAuthenticated = false;
+let viewingAccountSelection = null;
 
 // The modern workspace is the sole supported interface; the legacy theme has
 // no conditional stylesheet or per-browser toggle.
@@ -91,8 +93,32 @@ function setToken(t) {
 }
 function getToken() { return localStorage.getItem(tokenKey); }
 function authHeaders() { const t=getToken(); return t? { 'Authorization': 'Bearer '+t } : {}; }
-function isAuthed(){ return !!getToken(); }
-function doLogout(){ setToken(null); try{ history.replaceState({},'', '/'); }catch(_){} location.reload(); }
+function isAuthed(){ return !!getToken() || sessionAuthenticated; }
+const authSyncChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('volarithm-auth') : null;
+function handleExternalLogout(){
+    sessionAuthenticated = false;
+    setToken(null);
+    stopMarketLiveUpdates();
+    try { location.replace('/about'); } catch (_) { location.href = '/about'; }
+}
+if (authSyncChannel) {
+    authSyncChannel.addEventListener('message', (event)=>{
+        if (event?.data?.type === 'logout') handleExternalLogout();
+    });
+}
+window.addEventListener('storage', (event)=>{
+    if ((event.key === tokenKey && !event.newValue) || event.key === 'volarithm-auth-logout') {
+        handleExternalLogout();
+    }
+});
+async function doLogout(){
+    try { await fetch('/api/logout', {method:'POST', headers:authHeaders()}); } catch (_) {}
+    sessionAuthenticated = false;
+    setToken(null);
+    try { authSyncChannel?.postMessage({type:'logout'}); } catch (_) {}
+    try { localStorage.setItem('volarithm-auth-logout', String(Date.now())); } catch (_) {}
+    try { location.replace('/about'); } catch (_) { location.href = '/about'; }
+}
 function show(page) {
     const target = $(page);
     $$('.page').forEach(el => {
@@ -111,7 +137,17 @@ function routeFromLocation(){
     if (!(p.startsWith('/user') || p.startsWith('/home'))) stopMarketLiveUpdates();
     if (p.startsWith('/admin')) { if (isAuthed() && isAdmin){ show('#page-admin'); loadAdmin(); } else { show('#page-home'); } closeMenus(); return; }
     if (p.startsWith('/profile')) { if (isAuthed()){ loadProfile(); show('#page-profile'); } else { show('#page-home'); } closeMenus(); return; }
-    if (p.startsWith('/user') || p.startsWith('/home')) { if (isAuthed()){ show('#page-user'); loadUserData({preserve:true}); } else { show('#page-home'); } closeMenus(); return; }
+    if (p.startsWith('/user') || p.startsWith('/home')) {
+        if (isAuthed()) {
+            show('#page-user');
+            loadUserData({preserve:true});
+        } else {
+            try { history.replaceState(null, '', '/about'); } catch (_) {}
+            show('#page-home');
+        }
+        closeMenus();
+        return;
+    }
     if (p.startsWith('/about')) { show('#page-home'); closeMenus(); return; }
     // Default routing: if authenticated, go to user page; otherwise home
     if (isAuthed()) {
@@ -144,27 +180,24 @@ $('#nav-admin').addEventListener('click', (e)=>{ e.preventDefault(); try{ histor
 // Auth dialog
 const dlg = $('#dlg-auth');
 function openAuth(mode) {
-    console.log('openAuth called with mode:', mode);
-    $('#auth-title').textContent = mode === 'signup' ? 'Sign Up' : 'Sign In';
+    console.log('Opening sign-up dialog');
+    $('#auth-title').textContent = 'Sign Up';
     $('#auth-hint').textContent = '';
-    // reset fields for a clean start
-    $('#auth-username').value = '';
-    $('#auth-password').value = '';
+    $('#auth-form').reset();
     $('#pw-req').style.display = 'none';
     $$('#pw-req li').forEach(li=>li.classList.remove('ok'));
-    // submit button label
-    $('#auth-submit').textContent = (mode === 'signup') ? 'Sign Up' : 'Login';
-    // set password autocomplete best-practice for mode
+    $('#auth-submit').textContent = 'Sign Up';
     const pw = $('#auth-password');
-    pw.setAttribute('autocomplete', mode === 'signup' ? 'new-password' : 'current-password');
-    dlg.dataset.mode = mode;
+    pw.setAttribute('autocomplete', 'new-password');
+    pw.setAttribute('pattern', '(?=.*[A-Za-z])(?=.*\\d).{10,20}');
+    dlg.dataset.mode = 'signup';
     console.log('About to show dialog');
     dlg.showModal();
     console.log('Dialog should be visible now');
 }
 $('#cta-login').onclick = ()=> {
 console.log('Login button clicked');
-openAuth('login');
+location.href = '/login';
 };
 $('#cta-signup').onclick = ()=> {
 console.log('Signup button clicked');
@@ -260,7 +293,8 @@ let backdropDown = false;
 dlg.addEventListener('mousedown', (e)=>{ backdropDown = (e.target === dlg); });
 dlg.addEventListener('click', (e)=>{ if (e.target === dlg && backdropDown) { try{ dlg.close(); }catch(_){} } backdropDown=false; });
 
-// Save credentials in supported browsers (Credential Management API) and fallback for iOS/Safari
+// Save credentials in supported browsers after sign-up. Login itself uses a
+// normal browser form submission so native password managers can offer to save it.
 async function storeLoginForAutofill(username, password){
 try{
     if ('credentials' in navigator && window.PasswordCredential) {
@@ -269,68 +303,33 @@ try{
         await navigator.credentials.store(cred).catch(()=>{});
     }
 }catch{}
-// Fallback: submit a hidden form to /api/login in a hidden iframe to trigger save-password UX
-try{
-    let iframe = document.getElementById('pw-store-frame');
-    if (!iframe){
-        iframe = document.createElement('iframe');
-        iframe.name = 'pw-store-frame';
-        iframe.id = 'pw-store-frame';
-        iframe.style.display = 'none';
-        document.body.appendChild(iframe);
-    }
-    const form = document.createElement('form');
-    form.action = '/api/login';
-    form.method = 'POST';
-    form.target = 'pw-store-frame';
-    form.style.display = 'none';
-    const u = document.createElement('input'); u.name='username'; u.value = username;
-    const p = document.createElement('input'); p.name='password'; p.value = password; p.type='password';
-    form.appendChild(u); form.appendChild(p);
-    document.body.appendChild(form);
-    form.submit();
-    setTimeout(()=>{ form.remove(); }, 1500);
-}catch{}
 }
 
-$('#auth-submit').onclick = async (e)=>{
-    e.preventDefault();
+$('#auth-form').addEventListener('submit', async (e)=>{
     const u = $('#auth-username').value.trim();
     const p = $('#auth-password').value;
+    // Let login submit normally. This is important for browser password
+    // managers, which generally do not offer to save credentials after fetch().
+    if (dlg.dataset.mode !== 'signup') return;
+    e.preventDefault();
     try {
-        if (dlg.dataset.mode === 'signup') {
-            // client-side strong password check mirrors server rule
-            const strong = /^(?=.*[A-Za-z])(?=.*\d).{10,20}$/.test(p);
-            if (!strong) {
-                // Show requirements, place focus, and use native validity bubble
-                $('#pw-req').style.display = 'block';
-                const pw = $('#auth-password');
-                pw.setCustomValidity('Password must be 10-20 characters and include letters and numbers.');
-                pw.reportValidity();
-                pw.focus();
-                return;
-            } else {
-                $('#auth-password').setCustomValidity('');
-            }
+        // client-side strong password check mirrors server rule
+        const strong = /^(?=.*[A-Za-z])(?=.*\d).{10,20}$/.test(p);
+        if (!strong) {
+            $('#pw-req').style.display = 'block';
+            const pw = $('#auth-password');
+            pw.setCustomValidity('Password must be 10-20 characters and include letters and numbers.');
+            pw.reportValidity();
+            pw.focus();
+            return;
+        }
+        $('#auth-password').setCustomValidity('');
             const r = await fetch('/api/signup', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username:u,password:p,is_admin:false})});
             if (!r.ok) throw new Error((await r.json()).detail || 'signup failed');
-            // Prompt the browser to save these credentials now
             storeLoginForAutofill(u, p);
-            openAuth('login');
-            return;
-        } else {
-            const body = new URLSearchParams({username:u, password:p});
-            const r = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body});
-            if (!r.ok) throw new Error((await r.json()).detail || 'login failed');
-            const js = await r.json();
-            setToken(js.access_token);
-            dlg.close();
-            // Ask browser/OS to save the credentials
-            storeLoginForAutofill(u, p);
-            await postLogin();
-        }
+            location.href = '/login';
     } catch (err){ $('#auth-hint').textContent = err.message; }
-};
+});
 
 // Auth password eye toggle
 (function(){
@@ -378,8 +377,9 @@ if (isSignup){
 async function postLogin(){
     // Who am I
     const r = await fetch('/api/me', {headers: authHeaders()});
-    if (!r.ok) { setToken(null); return; }
+    if (!r.ok) { sessionAuthenticated = false; setToken(null); return; }
     const me = await r.json();
+    sessionAuthenticated = true;
     isAdmin = !!me.is_admin;
     currentUsername = me.username || '';
     document.body.classList.add('authed');
@@ -438,11 +438,15 @@ async function loadAdmin(){
             const td2 = document.createElement('td');
 
             // Format P&L with color coding
-            const pnl = Number(d.pnl_pct) || 0;
-            td2.textContent = pnl.toFixed(2) + '%';
-            if (pnl > 0) {
+            const pnl = Number(d.pnl_pct);
+            if (!Number.isFinite(pnl)) {
+                td2.textContent = '—';
+            } else {
+                td2.textContent = pnl.toFixed(2) + '%';
+            }
+            if (Number.isFinite(pnl) && pnl > 0) {
                 td2.style.color = '#4caf50'; // Green for profit
-            } else if (pnl < 0) {
+            } else if (Number.isFinite(pnl) && pnl < 0) {
                 td2.style.color = '#f44336'; // Red for loss
             }
 
@@ -495,6 +499,38 @@ function initAdminControls() {
         });
     }
 
+    const pauseAfterCycleBtn = $('#pause-after-cycle-btn');
+    if (pauseAfterCycleBtn) {
+        pauseAfterCycleBtn.addEventListener('click', async ()=>{
+            try {
+                const r = await fetch('/api/bot/pause-after-cycle', {method:'POST', headers:authHeaders()});
+                const js = await r.json().catch(()=>({}));
+                if (!r.ok) throw new Error(js.detail || 'Could not schedule the pause');
+                showToast('The current market cycle will finish, then trading will pause.', 'success', 4200);
+                const indicator = $('#bot-status-indicator');
+                if (indicator) indicator.textContent = 'Pausing After Today';
+            } catch (err) {
+                showToast(err.message || 'Could not schedule the pause', 'error');
+            }
+        });
+    }
+
+    const resumeTradingBtn = $('#resume-trading-btn');
+    if (resumeTradingBtn) {
+        resumeTradingBtn.addEventListener('click', async ()=>{
+            try {
+                const r = await fetch('/api/bot/resume-trading', {method:'POST', headers:authHeaders()});
+                const js = await r.json().catch(()=>({}));
+                if (!r.ok) throw new Error(js.detail || 'Could not resume trading');
+                showToast('Trading is enabled for the next market cycle.', 'success');
+                const indicator = $('#bot-status-indicator');
+                if (indicator) indicator.textContent = 'Running';
+            } catch (err) {
+                showToast(err.message || 'Could not resume trading', 'error');
+            }
+        });
+    }
+
     // Segmented controls
     function initSegControl(groupId) {
         const group = $(groupId);
@@ -532,6 +568,10 @@ function initAdminControls() {
                 const sm = (cj.stake_multiplier != null) ? String(cj.stake_multiplier) : '1';
                 const allowed = new Set(['0.5','1','2']);
                 setSegActive('#stake-group', allowed.has(sm) ? sm : '1');
+                const indicator = $('#bot-status-indicator');
+                if (indicator && cj.pause_after_current_cycle) {
+                    indicator.textContent = 'Pausing After Today';
+                }
             }
         } catch {}
     })();
@@ -852,7 +892,7 @@ function renderPredictionMarketCard(host, slug, payload){
     `;
 }
 
-function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRange){
+function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
     const title = String(active?.market?.question || active?.market?.title || slug || "Today's market").trim();
     const marketUrl = `https://polymarket.com/event/${encodeURIComponent(slug)}`;
     const upMid = Number(prices?.up?.mid);
@@ -860,6 +900,11 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
         throw new Error('Missing or invalid up.mid price');
     }
     const upPct = Math.max(0, Math.min(100, upMid > 1 ? upMid : (upMid * 100)));
+    const rawBtcMove = Number(btcChange?.change);
+    const hasBtcMove = Number.isFinite(rawBtcMove);
+    const btcMoveText = hasBtcMove
+        ? `BTC ${rawBtcMove >= 0 ? '+' : '-'}$${Math.abs(rawBtcMove).toLocaleString(undefined, {maximumFractionDigits:0})}`
+        : 'BTC move unavailable';
 
     const pts = Array.isArray(daySeries?.points) ? daySeries.points : [];
     const nowMs = Date.now();
@@ -923,19 +968,16 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
         return marketDayNoon - (24 * 60 * 60 * 1000);
     }
 
-    function rangeBounds(rangeKey){
-        const endMs = Date.now();
-        if (rangeKey === 'MKT'){
-            return { startMs: marketStartMs(), endMs };
-        }
-        const rangeMinutes = { '1M': 1, '10M': 10, '30M': 30, '1H': 60, '3H': 180 };
-        const mins = rangeMinutes[rangeKey] || 60;
-        return { startMs: endMs - (mins * 60 * 1000), endMs };
+    function rangeBounds(){
+        // Deliberately end at "now", not the scheduled market close.  The
+        // visible range expands through the day while retaining its 9 AM PT
+        // (noon ET) market-open anchor.
+        return { startMs: marketStartMs(), endMs: Date.now() };
     }
 
-    function pointsForRange(rangeKey){
+    function pointsForRange(){
         if (!n){
-            const b = rangeBounds(rangeKey);
+            const b = rangeBounds();
             // Keep a real, inspectable baseline visible while the recorder is
             // warming up or a refresh temporarily returns no historical rows.
             return {
@@ -946,22 +988,14 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
                 ...b,
             };
         }
-        const b = rangeBounds(rangeKey);
+        const b = rangeBounds();
         const window = normalized.filter((p)=>p.t >= b.startMs && p.t <= (b.endMs + 60 * 1000));
-        if (window.length >= 2) return { points: window, ...b };
-        if (window.length === 1) return { points: [window[0], { ...window[0], t: b.endMs, up: upPct }], ...b };
-        const last = normalized[normalized.length - 1];
-        return last
-            ? { points: [{ ...last, t: b.startMs, up: last.up }, { ...last, t: b.endMs, up: upPct }], ...b }
-            : { points: [], ...b };
+        return { points: window, ...b };
     }
 
-    function labelFor(ts, rangeKey){
+    function labelFor(ts){
         const d = new Date(ts);
         const opts = { timeZone: (userTimezone || 'America/Los_Angeles') };
-        if (rangeKey === '3H' || rangeKey === '1H' || rangeKey === '30M' || rangeKey === '10M' || rangeKey === '1M') {
-            return d.toLocaleTimeString([], { ...opts, hour:'numeric', minute:'2-digit' });
-        }
         return d.toLocaleTimeString([], { ...opts, hour:'numeric' }).replace(':00','');
     }
 
@@ -969,7 +1003,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
         return new Date(ts).toLocaleString([], { timeZone: (userTimezone || 'America/Los_Angeles'), month:'short', day:'numeric', hour:'numeric', minute:'2-digit' });
     }
 
-    function chartMarkup(data, rangeKey, bounds){
+    function chartMarkup(data, bounds){
         const m = data.length;
         const startMs = Number(bounds?.startMs || Date.now() - 3600000);
         const endMs = Math.max(startMs + 1000, Number(bounds?.endMs || Date.now()));
@@ -983,7 +1017,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
         const lastY = m ? toY(data[m - 1].up) : toY(upPct);
         const ticks = [0, .2, .4, .6, .8, 1].map((r)=>{
             const ts = startMs + r * (endMs - startMs);
-            return labelFor(ts, rangeKey);
+            return labelFor(ts);
         });
         return `
             <div class="ym-graph-stage" id="ym-graph-stage">
@@ -1037,11 +1071,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
                     <span class="ym-main" id="ym-main">${upPct.toFixed(0)}% chance</span>
                     <span class="ym-delta pos" id="ym-delta">+0.0%</span>
                 </div>
-                <div class="ym-ranges">
-                    <button type="button" data-range="MKT">MKT</button>
-                    <button type="button" data-range="3H">3H</button>
-                    <button type="button" data-range="1H">1H</button>
-                </div>
+                <span class="ym-btc-move ${hasBtcMove && rawBtcMove < 0 ? 'neg' : 'pos'}">${btcMoveText}</span>
             </div>
             <div class="ym-mini-title">${title}</div>
             <div class="ym-graph-wrap" id="ym-graph-wrap"></div>
@@ -1051,7 +1081,6 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
     const graphWrap = host.querySelector('#ym-graph-wrap');
     const main = host.querySelector('#ym-main');
     const deltaEl = host.querySelector('#ym-delta');
-    const buttons = Array.from(host.querySelectorAll('.ym-ranges button'));
 
     function bindHover(data, bounds){
         const stage = graphWrap?.querySelector('#ym-graph-stage');
@@ -1116,8 +1145,8 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
         stage.addEventListener('touchend', hideHover);
     }
 
-    const renderRange = (rangeKey)=>{
-        const ranged = pointsForRange(rangeKey);
+    const renderGraph = ()=>{
+        const ranged = pointsForRange();
         const data = ranged.points;
         const first = data.length ? pctValue(data[0].up) : upPct;
         const last = data.length ? pctValue(data[data.length-1].up) : upPct;
@@ -1129,16 +1158,11 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, preferredRa
             deltaEl.classList.toggle('neg', dlt < 0);
         }
         if (graphWrap) {
-            graphWrap.innerHTML = chartMarkup(data, rangeKey, ranged);
+            graphWrap.innerHTML = chartMarkup(data, ranged);
             bindHover(data, ranged);
         }
-        buttons.forEach((b)=> b.classList.toggle('active', b.dataset.range === rangeKey));
-        marketRangePreference = rangeKey;
     };
-
-    buttons.forEach((b)=> b.addEventListener('click', ()=> renderRange(b.dataset.range || 'MKT')));
-    const allowed = new Set(['MKT', '3H', '1H']);
-    renderRange(allowed.has(preferredRange) ? preferredRange : 'MKT');
+    renderGraph();
 }
 
 function stopMarketLiveUpdates(){
@@ -1150,24 +1174,32 @@ function stopMarketLiveUpdates(){
 
 async function fetchLocalMarketSeries(active, slug){
     const activeDate = String(active?.date || '');
-    const [dayResp, curResp, gammaEvent] = await Promise.all([
+    const [dayResp, gammaEvent, btcChangeResp] = await Promise.all([
         fetch(`/api/prices/day?date=${encodeURIComponent(activeDate)}`, { headers: authHeaders() }),
-        fetch('/api/prices/current', { headers: authHeaders() }),
         fetchPolymarketEventBySlug(slug).catch(() => null),
+        fetch('/api/market/btc-change', { headers: authHeaders() }).catch(() => null),
     ]);
-    if (!dayResp.ok || !curResp.ok) return null;
+    if (!dayResp.ok) return null;
     const day = await dayResp.json().catch(()=>({}));
     const merged = {
         points: (Array.isArray(day?.points) ? day.points : []),
     };
-    const cur = await curResp.json().catch(()=>({}));
+    let current = {};
+    const curResp = await fetch('/api/prices/current', { headers: authHeaders() });
+    if (curResp.ok) current = await curResp.json().catch(()=>({}));
     const gammaCur = currentFromGammaEvent(gammaEvent, slug);
-    const bestCur = preferBestCurrent(cur, gammaCur);
+    const bestCur = preferBestCurrent(current, gammaCur);
     if (!currentLooksUsable(bestCur)) {
         throw new Error('Missing current market price from both local and Gamma sources');
     }
     const activeWithGamma = applyGammaEventToActive(active, gammaEvent, slug);
-    return { merged, cur: bestCur, active: activeWithGamma };
+    const btcChange = btcChangeResp?.ok ? await btcChangeResp.json().catch(()=>null) : null;
+    return { merged, cur: bestCur, active: activeWithGamma, btcChange };
+}
+
+function formatMarketDate(value){
+    const date = new Date(`${value}T12:00:00`);
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, {month:'short', day:'numeric', year:'numeric'});
 }
 
 async function renderPolymarketFallback(host, slug){
@@ -1240,7 +1272,11 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
                 const cur = await curResp.json().catch(()=>({}));
                 if (currentLooksUsable(cur)) {
                     const liveSeries = withLatestCurrentPoint(marketSeriesCache.merged, cur);
-                    renderLocalGraphCard(host, marketSeriesCache.slug, marketSeriesCache.active, liveSeries, cur, marketRangePreference);
+                    const btcChangeResp = await fetch('/api/market/btc-change', { headers: authHeaders() }).catch(() => null);
+                    if (btcChangeResp?.ok) {
+                        marketSeriesCache.btcChange = await btcChangeResp.json().catch(() => marketSeriesCache.btcChange);
+                    }
+                    renderLocalGraphCard(host, marketSeriesCache.slug, marketSeriesCache.active, liveSeries, cur, marketSeriesCache.btcChange);
                     return;
                 }
             }
@@ -1272,10 +1308,10 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
                 const local = await fetchLocalMarketSeries(active, slug);
                 if (local){
                     await ensureMarketLoaderVisible(host, showLoading);
-                    marketSeriesCache = { active: local.active || active, slug, merged: local.merged };
+                    marketSeriesCache = { active: local.active || active, slug, merged: local.merged, btcChange: local.btcChange };
                     marketSeriesLastRefreshMs = Date.now();
                     const liveSeries = withLatestCurrentPoint(local.merged, local.cur);
-                    renderLocalGraphCard(host, slug, local.active || active, liveSeries, local.cur, marketRangePreference);
+                    renderLocalGraphCard(host, slug, local.active || active, liveSeries, local.cur, local.btcChange);
                     clearMarketLoadingState(host);
                     if (setupLive){
                         stopMarketLiveUpdates();
@@ -1412,8 +1448,17 @@ async function loadUserData(opts = {}){
     stopMarketLiveUpdates();
 
     try {
-        // Start status and market embed in parallel so neither blocks the other
-        const statsPromise = isAdmin ? Promise.resolve() : loadUserStats(null, {preserve});
+        // Start status and market embed in parallel so neither blocks the other.
+        // Admin status data starts immediately for the remembered account, which
+        // prevents a previous account's numbers from flashing during navigation.
+        const rememberedAccount = isAdmin ? getRememberedViewingAccount() : null;
+        const rememberedStatsAccount = rememberedAccount === '*' ? currentUsername : rememberedAccount;
+        const statsPromise = isAdmin && rememberedStatsAccount
+            ? loadUserStats(rememberedStatsAccount, {preserve:true, force:true})
+            : (isAdmin ? Promise.resolve() : loadUserStats(null, {preserve}));
+        const dailyPromise = isAdmin && rememberedAccount
+            ? loadDailyPnl(rememberedAccount)
+            : (isAdmin ? Promise.resolve() : loadDailyPnl(null));
         const marketHost = document.getElementById('polymarket-embed-host');
         const keepMarketVisible = !!(marketHost && marketHost.childElementCount);
         const embedPromise = updatePolymarketEmbed({showLoading: !keepMarketVisible, setupLive:true, allowFastPath:true});
@@ -1426,7 +1471,7 @@ async function loadUserData(opts = {}){
             if (toolbar) toolbar.classList.add('hidden');
             // Load this user's trades concurrently as well
             const tradesPromise = currentUsername ? loadTrades(currentUsername) : Promise.resolve();
-            await Promise.allSettled([statsPromise, embedPromise, tradesPromise]);
+            await Promise.allSettled([statsPromise, embedPromise, tradesPromise, dailyPromise]);
             return;
         }
 
@@ -1453,39 +1498,12 @@ async function loadUserData(opts = {}){
                 return name;
             };
 
-            // Remove duplicates and filter out unwanted accounts
+            // The API already returns the configured admin order. Keep that
+            // order intact and hide non-trading audit data from this selector.
             const uniqueAccounts = [...new Set(js.accounts||[])]
-                .filter(a => a && a.toLowerCase() !== 'chart_cache');
+                .filter(a => a && !['chart_cache', 'performance_audit'].includes(a.toLowerCase()));
 
-            // Keep all accounts including Founders
-            const accounts = uniqueAccounts;
-
-        // Sort accounts: Founders first (after All accounts), then current user, then other admins, then regular users
-        const sortedAccounts = accounts.sort((a, b) => {
-            const aIsFounders = /^founders?$/i.test(a);
-            const bIsFounders = /^founders?$/i.test(b);
-            const aIsCurrentUser = (a === currentUsername);
-            const bIsCurrentUser = (b === currentUsername);
-            const aIsAdmin = adminUsers.has(a);
-            const bIsAdmin = adminUsers.has(b);
-
-            // Founders always comes first (after All accounts)
-            if (aIsFounders && !bIsFounders) return -1;
-            if (!aIsFounders && bIsFounders) return 1;
-
-            // Then current user (if not Founders)
-            if (aIsCurrentUser && !bIsCurrentUser && !aIsFounders) return -1;
-            if (!aIsCurrentUser && bIsCurrentUser && !bIsFounders) return 1;
-
-            // Then other admins
-            if (aIsAdmin && !bIsAdmin) return -1;
-            if (!aIsAdmin && bIsAdmin) return 1;
-
-            // Finally alphabetical
-            return a.localeCompare(b);
-        });
-
-        sortedAccounts.forEach(a=>{
+        uniqueAccounts.forEach(a=>{
             const opt=document.createElement('option');
             opt.value=a;
             opt.textContent=labelForAccount(a);
@@ -1493,21 +1511,29 @@ async function loadUserData(opts = {}){
         });
         initUserAccountMenu();
         if (sel.options.length){
-            const preferred = Array.from(sel.options).find((opt)=> opt.value === currentUsername)
+            const preferred = Array.from(sel.options).find((opt)=> opt.value === rememberedAccount)
+                || Array.from(sel.options).find((opt)=> opt.value === currentUsername)
                 || sel.options[1]
                 || sel.options[0];
             sel.value = preferred.value;
+            rememberViewingAccount(sel.value);
             syncUserAccountMenuFromSelect();
             await loadTrades(sel.value);
-            if (sel.value !== '*') await loadUserStats(sel.value, {preserve:true, force:true});
+            if (sel.value !== rememberedAccount) {
+                const statsAccount = sel.value === '*' ? currentUsername : sel.value;
+                await loadUserStats(statsAccount, {preserve:false, force:true});
+                await loadDailyPnl(sel.value);
+            }
         } else {
             syncUserAccountMenuFromSelect();
         }
         sel.onchange = ()=>{
+            rememberViewingAccount(sel.value);
             syncUserAccountMenuFromSelect();
             loadTrades(sel.value);
             const statsAccount = sel.value === '*' ? currentUsername : sel.value;
             loadUserStats(statsAccount, {preserve:false, force:true});
+            loadDailyPnl(sel.value);
         };
     }
     // Ensure the parallel tasks finish before we complete load
@@ -1526,31 +1552,22 @@ async function loadUserData(opts = {}){
 
 async function loadUserStats(accountName = null, opts = {}) {
     const requestedAccount = String(accountName || currentUsername || '').trim();
-    const preserve = opts.preserve === true && userStatsHasData;
+    const preserve = opts.preserve === true && userStatsHasData && userStatsAccountName === requestedAccount;
     const force = opts.force === true;
     if (!force && userStatsHasData && userStatsAccountName === requestedAccount && (Date.now() - userStatsLastRefreshMs) < USER_STATS_CACHE_MS) return;
     const requestId = ++userStatsRequestId;
-    const statusIndicator = document.getElementById('status-indicator');
-    const statusText = document.getElementById('status-text');
     const totalProfitElement = document.getElementById('user-total-profit');
     const currentStakeElement = document.getElementById('user-current-stake');
+    const marketExposureElement = document.getElementById('user-market-exposure');
     const safeBalanceElement = document.getElementById('user-safe-balance');
+    // Kept as null placeholders while loading older cached markup; the status
+    // slot is now represented by the account's actual market exposure.
+    const statusIndicator = null;
+    const statusText = null;
+    const botStatus = null;
 
     console.log('[loadUserStats] called');
-    if (statusIndicator && !preserve) {
-        statusIndicator.textContent = '';
-        statusIndicator.style.display = 'none';
-    }
-    const botStatus = document.getElementById('user-bot-status');
-    if (botStatus && !preserve) {
-        botStatus.classList.add('loading-text');
-    }
-    if (statusText && !preserve) {
-        statusText.textContent = '';
-        statusText.setAttribute('aria-label', 'Loading');
-        statusText.classList.remove('loading-inline');
-    }
-    if (!preserve) [totalProfitElement, currentStakeElement, safeBalanceElement]
+    if (!preserve) [totalProfitElement, currentStakeElement, marketExposureElement, safeBalanceElement]
         .forEach((el)=>{
             if (!el) return;
             el.classList.add('loading-text');
@@ -1589,13 +1606,19 @@ async function loadUserStats(accountName = null, opts = {}) {
                 currentStakeElement.removeAttribute('aria-label');
                 console.log('[loadUserStats] Stake updated:', currentStake);
             }
+            if (marketExposureElement) {
+                const rawExposure = Number(summary.current_position_cost ?? 0);
+                const exposure = Number.isFinite(rawExposure) ? rawExposure : 0;
+                marketExposureElement.textContent = `$${exposure.toFixed(2)}`;
+                marketExposureElement.removeAttribute('aria-label');
+            }
             if (safeBalanceElement) {
                 const raw = Number(summary.total_balance ?? summary.safe_balance ?? summary.holdings_value ?? 0);
                 const safeBal = Number.isFinite(raw) ? raw : 0;
                 safeBalanceElement.textContent = `$${safeBal.toFixed(2)}`;
                 safeBalanceElement.removeAttribute('aria-label');
             }
-            [totalProfitElement, currentStakeElement, safeBalanceElement]
+            [totalProfitElement, currentStakeElement, marketExposureElement, safeBalanceElement]
                 .forEach((el)=> el && el.classList.remove('loading-text'));
         } catch (e) {
             console.warn('Summary load failed or incomplete:', e);
@@ -1630,7 +1653,7 @@ async function loadUserStats(accountName = null, opts = {}) {
                 console.log('[loadUserStats] Status set to Active');
             }
         } else {
-            console.error('[loadUserStats] Status elements not found');
+            // Trading status has been replaced by Market Exposure.
         }
 
         userStatsHasData = true;
@@ -1643,9 +1666,11 @@ async function loadUserStats(accountName = null, opts = {}) {
         // Set fallback values with proper error handling
         if (!preserve && totalProfitElement) totalProfitElement.textContent = '$0.00';
         if (!preserve && currentStakeElement) currentStakeElement.textContent = '$0.00';
+        if (!preserve && marketExposureElement) marketExposureElement.textContent = '$0.00';
         if (!preserve && safeBalanceElement) safeBalanceElement.textContent = '$0.00';
         if (totalProfitElement) totalProfitElement.removeAttribute('aria-label');
         if (currentStakeElement) currentStakeElement.removeAttribute('aria-label');
+        if (marketExposureElement) marketExposureElement.removeAttribute('aria-label');
         if (safeBalanceElement) safeBalanceElement.removeAttribute('aria-label');
         if (statusText) {
             statusText.removeAttribute('aria-label');
@@ -1655,7 +1680,7 @@ async function loadUserStats(accountName = null, opts = {}) {
         if (botStatus) {
             botStatus.classList.remove('loading-text');
         }
-        [totalProfitElement, currentStakeElement, safeBalanceElement]
+        [totalProfitElement, currentStakeElement, marketExposureElement, safeBalanceElement]
             .forEach((el)=> el && el.classList.remove('loading-text'));
 
         // Keep default "Active" status on error
@@ -1823,10 +1848,7 @@ async function streamLogs(){
 
 // Initial state: avoid flash by routing synchronously before any async fetch
 (async function initRoute(){
-const authed = !!getToken();
-if (authed) {
-    try { await postLogin(); } catch(e) {}
-}
+try { await postLogin(); } catch(e) {}
 // Correctly route based on the initial path, which might have been updated by postLogin
 if (!routeFromHash()) {
     routeFromLocation();
@@ -1953,6 +1975,25 @@ let myTradingAccount = null;
 let adminDraggingAccountEl = null;
 let adminLastDragClientY = null;
 let adminDeleteTargetName = '';
+
+function viewingAccountStorageKey(){
+    return currentUsername ? `volarithm-viewing-account:${currentUsername}` : 'volarithm-viewing-account';
+}
+
+function getRememberedViewingAccount(){
+    if (viewingAccountSelection) return viewingAccountSelection;
+    try {
+        const saved = sessionStorage.getItem(viewingAccountStorageKey());
+        if (saved) viewingAccountSelection = saved;
+    } catch (_) {}
+    return viewingAccountSelection;
+}
+
+function rememberViewingAccount(value){
+    const next = String(value || '*');
+    viewingAccountSelection = next;
+    try { sessionStorage.setItem(viewingAccountStorageKey(), next); } catch (_) {}
+}
 
 function setUserAccountUIValue(value){
     const sel = document.getElementById('user-account');
@@ -2169,6 +2210,63 @@ function profileWalletOwnerValue(){
 function profileSafeValue(){
     const el = $('#pf-tr-safe');
     return (el?.dataset?.value || '').trim();
+}
+
+async function loadDailyPnl(accountName = null){
+    const list = document.getElementById('daily-pnl-list');
+    if (!list) return;
+    const requestId = ++dailyPnlRequestId;
+    list.innerHTML = '<div class="daily-pnl-empty loading-text">Loading finalized days...</div>';
+    try{
+        const params = new URLSearchParams();
+        if (isAdmin && accountName) params.set('account', accountName);
+        const suffix = params.size ? `?${params.toString()}` : '';
+        const response = await fetch(`/api/history/daily${suffix}`, {headers: authHeaders()});
+        if (!response.ok) throw new Error('Could not load daily P&L');
+        const payload = await response.json().catch(()=>({}));
+        if (requestId !== dailyPnlRequestId) return;
+        const days = Array.isArray(payload?.days) ? payload.days : [];
+        if (!days.length){
+            list.innerHTML = '<div class="daily-pnl-empty">No completed days with confirmed trades yet.</div>';
+            return;
+        }
+        list.replaceChildren(...days.map((day)=>{
+            const net = Number(day?.net) || 0;
+            const pnlPct = typeof day?.pnl_pct === 'number' ? day.pnl_pct : NaN;
+            const row = document.createElement('div');
+            row.className = `daily-pnl-row ${net > 0 ? 'positive' : (net < 0 ? 'negative' : '')}`;
+            row.setAttribute('role', 'listitem');
+
+            const dayLabel = document.createElement('span');
+            dayLabel.className = 'daily-pnl-day';
+            dayLabel.textContent = formatMarketDate(day?.date || '');
+
+            const detail = document.createElement('span');
+            detail.className = 'daily-pnl-detail';
+            const accountScope = Number(day?.accounts) > 1 ? ` · ${day.accounts} accounts` : '';
+            detail.textContent = `${Number(day?.trades) || 0} trades${accountScope}`;
+
+            const result = document.createElement('span');
+            result.className = 'daily-pnl-result';
+            result.textContent = `${net >= 0 ? '+' : '-'}$${Math.abs(net).toFixed(2)}`;
+
+            const returnValue = document.createElement('span');
+            returnValue.className = 'daily-pnl-return';
+            returnValue.textContent = Number.isFinite(pnlPct) ? `${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%` : 'No paired exit';
+
+            const copy = document.createElement('div');
+            copy.className = 'daily-pnl-copy';
+            copy.append(dayLabel, detail);
+            const numbers = document.createElement('div');
+            numbers.className = 'daily-pnl-numbers';
+            numbers.append(result, returnValue);
+            row.append(copy, numbers);
+            return row;
+        }));
+    }catch(error){
+        if (requestId !== dailyPnlRequestId) return;
+        list.innerHTML = '<div class="daily-pnl-empty">Daily P&amp;L is unavailable right now.</div>';
+    }
 }
 
 function enhanceSelect(select){
@@ -3142,8 +3240,9 @@ async function loadStats() {
             if (stats.days_running !== undefined) {
                 $('#st-days').textContent = stats.days_running;
             }
-            if (stats.total_profit_with_base || stats.total_profit) {
-                $('#st-profit').textContent = stats.total_profit_with_base || stats.total_profit;
+            if (stats.total_profit !== undefined) {
+                // Public P&L is confirmed cash flow plus the marked value of complete shares.
+                $('#st-profit').textContent = stats.total_profit;
             }
             if (stats.users !== undefined) {
                 $('#st-users').textContent = stats.users;
