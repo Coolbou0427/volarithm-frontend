@@ -1,0 +1,126 @@
+/* Permanent soft-square geometry for surfaces and controls.
+   Deliberately avoid global radius rules: dividers, rows, and nav underlines
+   are line treatments, not boxes, and must retain square ends. */
+html[data-layout="experimental"] {
+    --corner-radius: 4px;
+}
+
+html[data-layout="experimental"] :is(
+    .card,
+    [class*="-card"],
+    [class*="-panel"],
+    .panel,
+    .login-shell,
+    .signin-card,
+    .dialog,
+    .app-dialog,
+    dialog,
+    .appearance-dialog,
+    #appearance-dialog,
+    .user-drop,
+    .nav-drop,
+    .app-select-menu,
+    .app-select-btn,
+    .app-select-option,
+    .dropdown-menu,
+    .toast,
+    .empty-state,
+    .table-wrap,
+    .table-container,
+    .profile-card,
+    .danger-card,
+    .btn,
+    button,
+    input:not([type="checkbox"]):not([type="radio"]),
+    select,
+    textarea,
+    .input,
+    .field,
+    .pill,
+    .chip,
+    .badge,
+    .key-indicator,
+    .ta-state-chip,
+    .radio-choice,
+    .appearance-preview,
+    .drop-item,
+    .icon-btn,
+    .password-toggle,
+    .eye-toggle,
+    .eye-btn,
+    .ym-tooltip,
+    .market-skel-pill,
+    .market-skel-graph,
+    .market-loading-skeleton,
+    .daily-pnl-shimmer,
+    .stat .v.loading-text,
+    .stat .v.loading-text::after
+) {
+    border-radius: var(--corner-radius) !important;
+}
+
+/* Keep elements that are intentionally circular or pill-shaped as designed. */
+html[data-layout="experimental"] :is(
+    .brand .logo,
+    .avatar,
+    [class*="avatar"],
+    .status-dot,
+    .ym-dot,
+    .ym-current-point,
+    .ym-hover-dot,
+    .ta-enabled-switch .slider,
+    .ta-enabled-switch .slider::before,
+    .toast::before,
+    .hero-eyebrow i,
+    .ym-market-state::before
+) {
+    border-radius: 50% !important;
+}
+
+/* Lines and segmented controls should never inherit box rounding. */
+html[data-layout="experimental"] :is(
+    .nav,
+    .nav a,
+    .nav a::after,
+    .stats,
+    .stats > .stat,
+    .stat:not(.card),
+    .stat + .stat,
+    .info-row,
+    .account-row,
+    .profile-card,
+    .profile-workspace > .card,
+    .ta-account,
+    .ta-account-details,
+    .admin-card-heading,
+    .card-header,
+    .panel-header,
+    .section-header,
+    .ta-admin-role,
+    .ta-enabled-switch-row,
+    .ta-admin-role:focus-within,
+    .ta-enabled-switch-row:focus-within,
+    .table-wrap thead,
+    .table-wrap tbody,
+    .seg,
+    .seg-btn,
+    .priority-options,
+    .stake-options
+) {
+    border-radius: 0 !important;
+}
+
+/* Keep the segmented control outer shell square, with no rounded child joins. */
+html[data-layout="experimental"] :is(.seg, .priority-options, .stake-options) > * {
+    border-radius: 0 !important;
+}
+
+/* Profile uses full-width section separators in both layouts. Force the
+   actual section cards and shell square so their border edges stay straight. */
+html[data-layout="experimental"] body #page-profile .center-wrap,
+html[data-layout="experimental"] body #page-profile .profile-workspace,
+html[data-layout="experimental"] body #page-profile #account-card,
+html[data-layout="experimental"] body #page-profile #profile-trading-card,
+html[data-layout="experimental"] body #page-profile #delete-account-card {
+    border-radius: 0 !important;
+}

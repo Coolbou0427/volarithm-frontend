@@ -25,6 +25,7 @@ import csv
 import io
 import math
 import requests  # Polymarket data API
+from zoneinfo import ZoneInfo
 from eth_account import Account  # derive public address from private key
 from eth_utils import to_checksum_address
 from Crypto.Cipher import AES
@@ -73,11 +74,34 @@ from account_auth import _session_master_key as _backend_session_master_key
 STATS_CACHE = {
     'data': None,
     'last_update': None,
-    'update_interval': 30  # Update every 30 seconds instead of 5 minutes
+    'pacific_cycle': None,
+    'update_interval': 86400
 }
+MARKET_HISTORY_CACHE: Dict[tuple[str, str], tuple[float, List[Dict[str, Any]]]] = {}
+MARKET_HISTORY_STALE_KEYS: set[tuple[str, str]] = set()
+MARKET_HISTORY_CACHE_LOCK = threading.Lock()
 
 ABOUT_STATS_RESET_DATE = date(2026, 7, 18)
-ABOUT_STATS_EXCLUDED_ACCOUNTS = {"founder", "founders", "test", "performance_audit"}
+ABOUT_STATS_EXCLUDED_ACCOUNTS = {"founder", "test", "performance_audit", "founders_launch", "ml_research_development"}
+FOUNDERS_STARTING_FUNDING = 110.0
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def _about_stats_cycle(now=None):
+    local_now = now or datetime.now(PACIFIC_TZ)
+    if local_now.tzinfo is None:
+        local_now = local_now.replace(tzinfo=PACIFIC_TZ)
+    local_now = local_now.astimezone(PACIFIC_TZ)
+    cycle_date = local_now.date() if local_now.hour >= 12 else local_now.date() - timedelta(days=1)
+    next_noon = local_now.replace(hour=12, minute=0, second=0, microsecond=0)
+    if local_now >= next_noon:
+        next_noon += timedelta(days=1)
+    return cycle_date.isoformat(), next_noon.astimezone(timezone.utc).isoformat()
+
+
+def _home_stats_cycle(now=None):
+    """Use one settled homepage snapshot at noon Pacific each day."""
+    return _about_stats_cycle(now)
 
 
 def _about_stats_start_date(users_cfg: dict):
@@ -101,7 +125,7 @@ YAHOO_CRUMB_CACHE: Dict[str, Any] = {"crumb": None, "expires_at": 0.0}
 
 # Cache for /api/prices/current — new data points are recorded every 60s so
 # there is no benefit in hitting the CLOB API more often than that.
-_CURRENT_PRICES_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
+_CURRENT_PRICES_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0, "key": None}
 _BTC_CHANGE_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
 _CURRENT_PRICES_TTL = 55.0  # seconds
 
@@ -110,6 +134,11 @@ BASE = MODULE_ROOT or SERVER_DIR.parent
 STATE = BASE / "state"
 WEB_DIR = SERVER_DIR
 STATE.mkdir(exist_ok=True)
+HOME_ACCOUNT_STATS_PATH = STATE / "homepage_account_stats.json"
+HOME_ACCOUNT_STATS_LOCK = threading.RLock()
+HOME_ACCOUNT_STATS_STOP = threading.Event()
+HOME_ACCOUNT_STATS_THREAD: Optional[threading.Thread] = None
+HOME_WALLET_CACHE_SECONDS = 60
 
 USERS_DB_PATH = STATE / "users.json"
 CONTROL_PATH = STATE / "control.json"
@@ -361,19 +390,39 @@ def _closed_calendar_cash_pnl(records: List[dict], cutoff: date) -> dict:
     return _ledger_cash_pnl(closed, date.min)
 
 
+def _cash_pnl_before_pacific_market_open(records: List[dict], start_date: date) -> dict:
+    """Cash P&L through the last completed 9 a.m. Pacific market session."""
+    now_pt = datetime.now(PACIFIC_TZ)
+    market_open = now_pt.replace(hour=9, minute=0, second=0, microsecond=0)
+    if now_pt < market_open:
+        market_open -= timedelta(days=1)
+    closed = []
+    for record in records:
+        try:
+            recorded_at = datetime.fromisoformat(str(record.get("ts") or "").replace("Z", "+00:00"))
+            if recorded_at.tzinfo is None:
+                recorded_at = ET.localize(recorded_at)
+            recorded_at = recorded_at.astimezone(PACIFIC_TZ)
+        except (TypeError, ValueError):
+            continue
+        if recorded_at < market_open:
+            closed.append(record)
+    return _ledger_cash_pnl(closed, start_date)
+
+
 def _whole_share_value(positions: List[dict]) -> float:
     """Mark only complete shares; fractional dust contributes no public P&L value."""
     value = 0.0
     for position in positions:
         try:
-            size = max(0.0, float(position.get("size") or 0.0))
+            size = max(0.0, float(position.get("current_size", position.get("size", 0)) or 0.0))
         except (TypeError, ValueError):
             continue
         complete_shares = math.floor(size + 1e-9)
         if complete_shares <= 0:
             continue
         price = None
-        for key in ("curPrice", "currentPrice", "price"):
+        for key in ("current_price", "curPrice", "currentPrice", "price"):
             try:
                 candidate = float(position.get(key))
             except (TypeError, ValueError):
@@ -383,7 +432,7 @@ def _whole_share_value(positions: List[dict]) -> float:
                 break
         if price is None and size > 0:
             try:
-                price = max(0.0, float(position.get("currentValue") or 0.0) / size)
+                price = max(0.0, float(position.get("current_value", position.get("currentValue", 0)) or 0.0) / size)
             except (TypeError, ValueError):
                 price = 0.0
         value += complete_shares * float(price or 0.0)
@@ -400,12 +449,13 @@ def _account_position_addresses(account: dict) -> List[str]:
         account.get("wallet_owner"),
         account.get("address"),
     ]
-    private_key = _decrypt_session_key(account.get("private_key"))
-    if isinstance(private_key, str) and private_key.startswith("0x"):
-        try:
-            candidates.append(Account.from_key(private_key).address)
-        except Exception:
-            pass
+    for key_name in ("trading_session_key", "session_key", "private_key"):
+        private_key = _decrypt_session_key(account.get(key_name))
+        if isinstance(private_key, str) and private_key.startswith("0x"):
+            try:
+                candidates.append(Account.from_key(private_key).address)
+            except Exception:
+                pass
     addresses = []
     seen = set()
     for candidate in candidates:
@@ -419,14 +469,259 @@ def _account_position_addresses(account: dict) -> List[str]:
 
 def _fetch_positions(address: str) -> List[dict]:
     response = requests.get(
-        "https://data-api.polymarket.com/positions",
-        params={"user": address, "limit": 500, "sizeThreshold": 0},
+        "https://data-api.polymarket.com/v2/positions",
+        params={"user": address, "limit": 500, "filter_type": "TOKENS", "filter_amount": 0},
         headers={"User-Agent": "Volarithm/1.0"},
         timeout=12,
     )
     response.raise_for_status()
     data = response.json()
+    if isinstance(data, dict):
+        data = data.get("data", [])
     return data if isinstance(data, list) else []
+
+
+def _account_current_equity(account: dict, active_slug: Optional[str], active_token_ids: Optional[List[str]] = None) -> Optional[dict]:
+    """Read an account's current equity, keeping today's market positions at cost."""
+    addresses = _account_position_addresses(account)
+    if not addresses:
+        return None
+    wallet_cash = 0.0
+    position_value = 0.0
+    active_cost_basis = 0.0
+    active_ids = {str(value).strip().lower() for value in (active_token_ids or []) if value}
+    for address in addresses:
+        try:
+            balance, _ = _polygon_usdc_balance(address)
+            if balance is not None:
+                wallet_cash += float(balance)
+        except Exception as exc:
+            print(f"Could not read {account.get('name', 'account')} wallet balance: {exc}")
+        try:
+            positions = _fetch_positions(address)
+        except Exception as exc:
+            print(f"Could not read {account.get('name', 'account')} positions: {exc}")
+            continue
+        for position in positions:
+            identifiers = [str(position.get(key) or "").strip().lower() for key in ("event_slug", "eventSlug", "slug", "market_slug", "marketSlug")]
+            token_id = str(position.get("token_id", position.get("tokenId", "")) or "").strip().lower()
+            is_active_market = token_id in active_ids or bool(active_slug and any(active_slug.lower() == value or active_slug.lower() in value for value in identifiers if value))
+            try:
+                current_value = max(0.0, float(position.get("current_value", position.get("currentValue", 0)) or 0))
+            except (TypeError, ValueError):
+                current_value = 0.0
+            try:
+                size = max(0.0, float(position.get("current_size", position.get("size", 0)) or 0))
+                average_price = max(0.0, float(position.get("avg_price", position.get("avgPrice", position.get("price", 0))) or 0))
+                cost_basis = max(0.0, float(position.get("entry_cost_usdc", position.get("total_cost_usdc", position.get("initialValue", 0))) or 0))
+                if cost_basis <= 0:
+                    cost_basis = size * average_price
+            except (TypeError, ValueError):
+                cost_basis = 0.0
+            if is_active_market:
+                active_cost_basis += cost_basis
+                position_value += cost_basis
+            else:
+                position_value += current_value
+    equity = wallet_cash + position_value
+    return {
+        "wallet_cash": wallet_cash,
+        "position_value": position_value,
+        "active_market_cost_basis": active_cost_basis,
+        "equity": equity,
+    }
+
+
+def _founders_current_profit(account: dict, active_slug: Optional[str], active_token_ids: Optional[List[str]] = None) -> Optional[dict]:
+    """Founders P&L against the $110 original funding amount."""
+    equity = _account_current_equity(account, active_slug, active_token_ids)
+    if equity is not None:
+        equity["starting_funding"] = FOUNDERS_STARTING_FUNDING
+        equity["profit"] = equity["equity"] - FOUNDERS_STARTING_FUNDING
+    return equity
+
+
+def _read_home_account_stats() -> dict:
+    with HOME_ACCOUNT_STATS_LOCK:
+        try:
+            payload = json.loads(HOME_ACCOUNT_STATS_PATH.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                payload.setdefault("accounts", {})
+                return payload
+        except Exception:
+            pass
+    return {"daily_cycle": None, "daily_refreshed_at": None, "wallet_refreshed_at": 0, "accounts": {}}
+
+
+def _write_home_account_stats(payload: dict) -> None:
+    HOME_ACCOUNT_STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with HOME_ACCOUNT_STATS_LOCK:
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(HOME_ACCOUNT_STATS_PATH.parent),
+            prefix="homepage_account_stats_", suffix=".tmp", delete=False,
+        )
+        temp_path = Path(handle.name)
+        try:
+            with handle:
+                json.dump(payload, handle, indent=2)
+            os.replace(temp_path, HOME_ACCOUNT_STATS_PATH)
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _refresh_home_daily_stats(cycle: Optional[str] = None) -> None:
+    """Persist settled account profit and stake once for the daily close cycle."""
+    cycle = cycle or _home_stats_cycle()[0]
+    users_cfg = _load_users()
+    accounts_cfg = users_cfg.get("_trading_config", {}).get("accounts", [])
+    try:
+        up_id, down_id, market = _resolve_market_for_date(_active_market_date())
+        active_slug = str((market or {}).get("slug") or "") or None
+        active_ids = [str(value) for value in (up_id, down_id) if value]
+    except Exception:
+        active_slug = None
+        active_ids = []
+
+    payload = _read_home_account_stats()
+    saved_accounts = payload.get("accounts") if isinstance(payload.get("accounts"), dict) else {}
+    refreshed = {}
+    for account in accounts_cfg:
+        name = str(account.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            ledger = STATE / name / "trades.jsonl"
+            records = _read_jsonl(ledger, limit=50000) if ledger.exists() else []
+            if name.casefold() == "founders":
+                current = _account_current_equity(account, active_slug, active_ids)
+                profit = round(current["equity"] - FOUNDERS_STARTING_FUNDING, 2) if current else 0.0
+            else:
+                profit = round(_cash_pnl_before_pacific_market_open(records, date.min)["cash_pnl"], 2)
+            session_path = STATE / name / "session_state.json"
+            session = json.loads(session_path.read_text(encoding="utf-8")) if session_path.exists() else {}
+            stake = float(session.get("session_stake") or 0.0)
+            previous = saved_accounts.get(name, {}) if isinstance(saved_accounts.get(name), dict) else {}
+            refreshed[name] = {
+                **previous,
+                "profit": profit,
+                "current_stake": max(0.0, stake),
+                "daily_cycle": cycle,
+            }
+        except Exception as exc:
+            print(f"Could not refresh stored homepage stats for {name}: {exc}")
+            previous = saved_accounts.get(name)
+            if isinstance(previous, dict):
+                refreshed[name] = previous
+
+    payload["daily_cycle"] = cycle
+    payload["daily_refreshed_at"] = datetime.now(timezone.utc).isoformat()
+    payload["accounts"] = {**saved_accounts, **refreshed}
+    _write_home_account_stats(payload)
+
+
+def _refresh_home_wallet_balances() -> None:
+    """Refresh the separately cached live wallet balances without touching settled P&L."""
+    accounts_cfg = _load_users().get("_trading_config", {}).get("accounts", [])
+    payload = _read_home_account_stats()
+    saved_accounts = payload.get("accounts") if isinstance(payload.get("accounts"), dict) else {}
+    refreshed_any = False
+    for account in accounts_cfg:
+        name = str(account.get("name") or "").strip()
+        if not name:
+            continue
+        addresses = _account_position_addresses(account)
+        if not addresses:
+            continue
+        balance = 0.0
+        parts: Dict[str, float] = {}
+        complete = True
+        seen = set()
+        for address in addresses:
+            if address.lower() in seen:
+                continue
+            seen.add(address.lower())
+            try:
+                amount, tokens = _polygon_usdc_balance(address)
+                if amount is None:
+                    complete = False
+                    break
+                balance += float(amount)
+                for symbol, value in tokens.items():
+                    parts[symbol] = parts.get(symbol, 0.0) + float(value)
+            except Exception:
+                complete = False
+                break
+        if not complete:
+            continue
+        previous = saved_accounts.get(name, {}) if isinstance(saved_accounts.get(name), dict) else {}
+        saved_accounts[name] = {
+            **previous,
+            "wallet_balance": round(balance, 2),
+            "wallet_tokens": {key: round(value, 2) for key, value in parts.items()},
+            "wallet_refreshed_at": time.time(),
+        }
+        refreshed_any = True
+    if refreshed_any:
+        payload["accounts"] = saved_accounts
+        payload["wallet_refreshed_at"] = time.time()
+        _write_home_account_stats(payload)
+
+
+def _home_account_stats_loop() -> None:
+    last_wallet_refresh = 0.0
+    while not HOME_ACCOUNT_STATS_STOP.is_set():
+        try:
+            cycle = _home_stats_cycle()[0]
+            payload = _read_home_account_stats()
+            if payload.get("daily_cycle") != cycle:
+                _refresh_home_daily_stats(cycle)
+            if time.time() - last_wallet_refresh >= HOME_WALLET_CACHE_SECONDS:
+                _refresh_home_wallet_balances()
+                last_wallet_refresh = time.time()
+        except Exception as exc:
+            print(f"Homepage stats updater failed: {exc}")
+        HOME_ACCOUNT_STATS_STOP.wait(10)
+
+
+def _start_home_account_stats_updater() -> None:
+    global HOME_ACCOUNT_STATS_THREAD
+    HOME_ACCOUNT_STATS_STOP.clear()
+    if HOME_ACCOUNT_STATS_THREAD is None or not HOME_ACCOUNT_STATS_THREAD.is_alive():
+        HOME_ACCOUNT_STATS_THREAD = threading.Thread(target=_home_account_stats_loop, daemon=True)
+        HOME_ACCOUNT_STATS_THREAD.start()
+
+
+def _stored_home_account_stats(name: str) -> dict:
+    payload = _read_home_account_stats()
+    record = payload.get("accounts", {}).get(name, {})
+    if not isinstance(record, dict):
+        record = {}
+    return record
+
+
+def _cached_home_wallet(name: str) -> Optional[dict]:
+    record = _read_home_account_stats().get("accounts", {}).get(name, {})
+    if not isinstance(record, dict) or record.get("wallet_balance") is None:
+        return None
+    return record
+
+
+def _save_home_wallet(name: str, balance: float, parts: Dict[str, float]) -> None:
+    payload = _read_home_account_stats()
+    accounts = payload.get("accounts") if isinstance(payload.get("accounts"), dict) else {}
+    previous = accounts.get(name, {}) if isinstance(accounts.get(name), dict) else {}
+    accounts[name] = {
+        **previous,
+        "wallet_balance": round(balance, 2),
+        "wallet_tokens": {key: round(value, 2) for key, value in parts.items()},
+        "wallet_refreshed_at": time.time(),
+    }
+    payload["accounts"] = accounts
+    payload["wallet_refreshed_at"] = time.time()
+    _write_home_account_stats(payload)
 
 
 def calculate_fresh_stats():
@@ -445,48 +740,77 @@ def calculate_fresh_stats():
         details = []
         total_cash_pnl = 0.0
         total_holdings_value = 0.0
-        queried_addresses = set()
+        total_profit = 0.0
+        total_starting_funding = 0.0
+        total_current_equity = 0.0
+        try:
+            active_up_id, active_down_id, active_market = _resolve_market_for_date(_active_market_date())
+            active_slug = str((active_market or {}).get("slug") or "") or None
+            active_token_ids = [str(value) for value in (active_up_id, active_down_id) if value]
+        except Exception:
+            active_slug = None
+            active_token_ids = []
 
         for account in accounts_cfg:
-            if not _is_account_enabled(account):
-                continue
             name = str(account.get("name") or "").strip() or "Unknown"
             ledger = STATE / name / "trades.jsonl"
-            cash = _ledger_cash_pnl(_read_jsonl(ledger, limit=50000), ledger_start_date)
-            holdings_value = 0.0
-            for address in _account_position_addresses(account):
-                key = address.lower()
-                if key in queried_addresses:
-                    continue
-                queried_addresses.add(key)
-                try:
-                    holdings_value += _whole_share_value(_fetch_positions(address))
-                except Exception as exc:
-                    print(f"Could not value positions for {name} ({address}): {exc}")
-
+            if not ledger.exists() or name.casefold() in {"test", "performance_audit", "founders_launch", "ml_research_development"}:
+                continue
+            records = _read_jsonl(ledger, limit=50000)
+            cash = _ledger_cash_pnl(records, ledger_start_date)
+            if not cash["trades"]:
+                continue
+            addresses = _account_position_addresses(account)
+            if not addresses:
+                continue
+            equity_info = _account_current_equity(account, active_slug, active_token_ids)
+            if equity_info is None:
+                continue
+            holdings_value = equity_info["position_value"]
             total_cash_pnl += cash["cash_pnl"]
             total_holdings_value += holdings_value
+            current_equity = round(equity_info["equity"], 2)
+            # Founders has a documented $110 starting contribution. For
+            # accounts without a recorded deposit baseline, infer their
+            # starting funding from current equity and the complete trade
+            # cash flow so open positions are not counted as profit.
+            starting_funding = round(
+                FOUNDERS_STARTING_FUNDING if name.casefold() == "founders" else current_equity - cash["cash_pnl"],
+                2,
+            )
+            account_profit = round(current_equity - starting_funding, 2)
+            total_profit += account_profit
+            total_starting_funding += starting_funding
+            total_current_equity += current_equity
             details.append({
                 "account": name,
                 "bought": round(cash["bought"], 2),
                 "sold": round(cash["sold"], 2),
                 "redeemed": round(cash["redeemed"], 2),
                 "whole_share_value": round(holdings_value, 2),
-                "profit": round(cash["cash_pnl"] + holdings_value, 2),
+                "profit": round(account_profit, 2),
+                "starting_funding": round(starting_funding, 2),
+                "wallet_cash": round(equity_info["wallet_cash"], 2),
+                "active_market_cost_basis": round(equity_info["active_market_cost_basis"], 2),
+                "account_equity": round(current_equity, 2),
+                "funding_source": "user-confirmed" if name.casefold() == "founders" else "inferred from current equity and trade history",
                 "trades": cash["trades"],
             })
 
-        total_profit = total_cash_pnl + total_holdings_value
+        _, next_refresh_at = _about_stats_cycle()
         return {
             "days_running": days_running,
             "users": _about_public_user_count(users_cfg),
             "realized_profit": f"${total_cash_pnl:.2f}",
             "holdings_value": f"${total_holdings_value:.2f}",
             "total_profit": f"${total_profit:.2f}",
+            "starting_funding": f"${total_starting_funding:.2f}",
+            "current_equity": f"${total_current_equity:.2f}",
             # Kept for older clients, but no historical base or manual adjustment is added.
             "total_profit_with_base": f"${total_profit:.2f}",
             "base_profit": "$0.00",
             "accounts": details,
+            "next_refresh_at": next_refresh_at,
         }
     except Exception as exc:
         print(f"Error calculating public stats: {exc}")
@@ -499,6 +823,7 @@ def calculate_fresh_stats():
             "total_profit_with_base": "$0.00",
             "base_profit": "$0.00",
             "accounts": [],
+            "next_refresh_at": _about_stats_cycle()[1],
         }
 
 def _load_bot_status() -> dict:
@@ -637,8 +962,10 @@ def get_public_stats():
     
     # Check if we have cached data that's still fresh
     now = time.time()
+    cycle, _ = _about_stats_cycle()
     if (STATS_CACHE['data'] is not None and 
         STATS_CACHE['last_update'] is not None and
+        STATS_CACHE.get('pacific_cycle') == cycle and
         now - STATS_CACHE['last_update'] < STATS_CACHE['update_interval']):
         return STATS_CACHE['data']
     
@@ -652,6 +979,7 @@ def get_public_stats():
         # Update cache
         STATS_CACHE['data'] = stats
         STATS_CACHE['last_update'] = now
+        STATS_CACHE['pacific_cycle'] = cycle
         
         return stats
         
@@ -665,7 +993,8 @@ def get_public_stats():
             'holdings_value': '$0.00',
             'total_profit': '$0.00',
             'base_profit': '$0.00',
-            'total_profit_with_base': '$0.00'
+            'total_profit_with_base': '$0.00',
+            'next_refresh_at': _about_stats_cycle()[1]
         }
 
 def _update_stats_cache_background():
@@ -676,6 +1005,7 @@ def _update_stats_cache_background():
             del fresh_stats['_fast_mode']
         STATS_CACHE['data'] = fresh_stats
         STATS_CACHE['last_update'] = time.time()
+        STATS_CACHE['pacific_cycle'] = _about_stats_cycle()[0]
         print(f"[INFO] Stats cache updated in background: {fresh_stats}")
     except Exception as e:
         print(f"[ERROR] Background stats update failed: {e}")
@@ -692,6 +1022,7 @@ def force_refresh_stats():
             del fresh_stats['_fast_mode']
         STATS_CACHE['data'] = fresh_stats
         STATS_CACHE['last_update'] = time.time()
+        STATS_CACHE['pacific_cycle'] = _about_stats_cycle()[0]
         return {"message": "Stats refreshed", "data": fresh_stats}
     except Exception as e:
         return {"error": str(e)}
@@ -883,7 +1214,27 @@ def _resolve_market_for_date(target_date):
     Resolve market for a specific day, preferring the year-specific slug so we do not
     accidentally pick a same month/day market from a previous year.
     """
-    # Try existing resolver first.
+    # Current Polymarket daily BTC markets use a timestamp-based slug. The
+    # timestamp is the market open (12:00 ET on the preceding calendar day).
+    # Resolve this exact daily contract first so display, chart history, and
+    # quote endpoints all use the same market as the official widget.
+    open_date = target_date - timedelta(days=1)
+    market_open = datetime.combine(open_date, datetime.min.time()).replace(hour=12)
+    market_open_et = ET.localize(market_open) if hasattr(ET, "localize") else market_open.replace(tzinfo=ET)
+    timestamp_slug = f"btc-updown-1d-{int(market_open_et.timestamp())}"
+    timestamp_market = _fetch_gamma_market_by_slug(timestamp_slug)
+    if timestamp_market:
+        end_txt = timestamp_market.get("endDate") or timestamp_market.get("end_date") or timestamp_market.get("endDateIso")
+        try:
+            end_dt = datetime.fromisoformat(str(end_txt).replace("Z", "+00:00"))
+            end_date = end_dt.astimezone(ET).date() if end_dt.tzinfo else end_dt.date()
+        except Exception:
+            end_date = None
+        ts_up, ts_dn = _extract_up_down_ids_from_market(timestamp_market)
+        if end_date == target_date and ts_up and ts_dn:
+            return ts_up, ts_dn, timestamp_market
+
+    # Legacy date-name resolver remains as a fallback for older listings.
     up_id = dn_id = None
     market = None
     try:
@@ -1702,6 +2053,13 @@ def update_user_trading_account(payload: UserTradingAccountUpdate, user: User = 
 
     if payload.enabled is not None:
         acct["user_enabled"] = bool(payload.enabled)
+        # An authenticated administrator may approve and enable their own
+        # trading account from Profile. Regular users remain admin-gated.
+        if payload.enabled and user.is_admin:
+            control = _load_control_data()
+            if control.get("pause_after_current_cycle"):
+                raise HTTPException(status_code=403, detail="Trading cannot be enabled during a scheduled global pause")
+            acct["admin_enabled"] = True
     if payload.priority is not None:
         if not user.is_admin:
             raise HTTPException(status_code=403, detail="Priority is admin-only")
@@ -2556,73 +2914,47 @@ def _fetch_clob_up_history_for_day(target_date: datetime) -> List[Dict[str, Any]
     up_id, _dn_id, _market = _resolve_market_for_date(target_date.date())
     if not up_id:
         return []
+    cache_key = (target_date.date().isoformat(), str(up_id))
     start_utc, end_utc = _market_window_utc_for_date(target_date)
     start_ts = int(start_utc.timestamp())
     end_ts = int(end_utc.timestamp())
     if end_ts <= start_ts:
         return []
-
     headers = {"Accept": "application/json", "User-Agent": _yahoo_user_agent()}
     history: List[Any] = []
-    try:
-        # Dense intraday series (close to the old minute-by-minute feel).
-        resp = requests.get(
-            f"{_clob_api_base().rstrip('/')}/prices-history",
-            params={
-                "market": up_id,
-                "interval": "1d",
-                "fidelity": 1,
-            },
-            timeout=7.5,
-            headers=headers,
-        )
-        if resp.status_code == 200:
-            payload = resp.json() if resp.content else {}
-            history = payload.get("history", []) if isinstance(payload, dict) else []
-            if not isinstance(history, list):
-                history = []
-    except Exception:
-        history = []
-
-    # Fallback for endpoint filter quirks: request full market history and clip locally.
-    if len(history) < 5:
+    cursor: Optional[str] = None
+    seen_cursors: set[str] = set()
+    base = "https://data-api.polymarket.com/v2/prices-history"
+    for _page in range(12):
+        params: Dict[str, Any] = {"token_id": up_id, "start": start_ts, "end": end_ts, "bucket_seconds": 60, "limit": 10000}
+        if cursor:
+            params["cursor"] = cursor
         try:
-            resp2 = requests.get(
-                f"{_clob_api_base().rstrip('/')}/prices-history",
-                params={"market": up_id, "startTs": start_ts, "endTs": end_ts, "interval": "1m", "fidelity": 10},
-                timeout=7.5,
-                headers=headers,
-            )
-            if resp2.status_code == 200:
-                payload2 = resp2.json() if resp2.content else {}
-                h2 = payload2.get("history", []) if isinstance(payload2, dict) else []
-                if isinstance(h2, list) and len(h2) > len(history):
-                    history = h2
-        except Exception:
-            pass
-
-    if len(history) < 5:
-        try:
-            resp3 = requests.get(
-                f"{_clob_api_base().rstrip('/')}/prices-history",
-                params={"market": up_id, "interval": "max", "fidelity": 1},
-                timeout=7.5,
-                headers=headers,
-            )
-            if resp3.status_code == 200:
-                payload3 = resp3.json() if resp3.content else {}
-                h3 = payload3.get("history", []) if isinstance(payload3, dict) else []
-                if isinstance(h3, list) and len(h3) > len(history):
-                    history = h3
-        except Exception:
-            pass
+            response = requests.get(base, params=params, timeout=8, headers=headers)
+            if response.status_code != 200:
+                print(f"[market-history] status={response.status_code} date={target_date.date()} token={up_id[:12]} points={len(history)}")
+                break
+            payload = response.json() if response.content else {}
+        except Exception as exc:
+            print(f"[market-history] error={type(exc).__name__} date={target_date.date()} points={len(history)}")
+            break
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        if not isinstance(rows, list):
+            break
+        history.extend(rows)
+        pagination = payload.get("pagination", {}) if isinstance(payload, dict) else {}
+        next_cursor = pagination.get("next_cursor") if isinstance(pagination, dict) else None
+        if not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = str(next_cursor)
 
     out: List[Dict[str, Any]] = []
     for row in history:
         if not isinstance(row, dict):
             continue
-        t_raw = row.get("t")
-        p_raw = row.get("p")
+        t_raw = row.get("timestamp")
+        p_raw = row.get("price")
         up = _normalize_probability(p_raw)
         if up is None:
             continue
@@ -2645,6 +2977,16 @@ def _fetch_clob_up_history_for_day(target_date: datetime) -> List[Dict[str, Any]
             "down": 1.0 - up,
         })
     out.sort(key=lambda x: x["ts"])
+    with MARKET_HISTORY_CACHE_LOCK:
+        if out:
+            MARKET_HISTORY_CACHE[cache_key] = (time.time(), out)
+            MARKET_HISTORY_STALE_KEYS.discard(cache_key)
+        else:
+            cached = MARKET_HISTORY_CACHE.get(cache_key)
+            if cached and time.time() - cached[0] < 6 * 60 * 60:
+                out = cached[1]
+                MARKET_HISTORY_STALE_KEYS.add(cache_key)
+    print(f"[market-history] date={target_date.date()} token={up_id[:12]} points={len(out)} start={out[0]['ts'] if out else 'none'} end={out[-1]['ts'] if out else 'none'}")
     return out
 
 
@@ -2656,6 +2998,7 @@ def prices_for_day(date: str, user: User = Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
     clob_points = _fetch_clob_up_history_for_day(d)
     local_points = _merge_day_points(d)
+    start_utc, end_utc = _market_window_utc_for_date(d)
     # Prefer authoritative CLOB history; only blend local tail points that are valid.
     points: List[Dict[str, Any]] = []
     if clob_points:
@@ -2664,6 +3007,14 @@ def prices_for_day(date: str, user: User = Depends(get_current_user)):
         for p in local_points:
             ts = str(p.get("ts") or "").strip()
             if not ts or ts <= latest_clob_ts:
+                continue
+            try:
+                local_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                if local_dt.tzinfo is None:
+                    local_dt = local_dt.replace(tzinfo=timezone.utc)
+                if local_dt < start_utc or local_dt > end_utc + timedelta(minutes=1):
+                    continue
+            except Exception:
                 continue
             up = _normalize_probability(p.get("up"))
             down = _normalize_probability(p.get("down"))
@@ -2693,9 +3044,24 @@ def prices_for_day(date: str, user: User = Depends(get_current_user)):
             down = 1.0 - up
         if up is None or down is None:
             continue
+        if up == 0.0 and down == 0.0:
+            continue
         by_ts[ts] = {"ts": ts, "up": up, "down": down}
     points = sorted(by_ts.values(), key=lambda x: x["ts"])
-    return {"date": d.date().isoformat(), "points": points}
+    scheduled_close = datetime(d.year, d.month, d.day, 12, 0, 0)
+    scheduled_close = ET.localize(scheduled_close) if hasattr(ET, "localize") else scheduled_close.replace(tzinfo=ET)
+    up_id, _down_id, _market = _resolve_market_for_date(d.date())
+    cache_key = (d.date().isoformat(), str(up_id or ""))
+    with MARKET_HISTORY_CACHE_LOCK:
+        stale_upstream = cache_key in MARKET_HISTORY_STALE_KEYS
+    source = "polymarket-stale" if clob_points and stale_upstream else "polymarket" if clob_points else "local"
+    return {
+        "date": d.date().isoformat(),
+        "open_utc": start_utc.isoformat().replace("+00:00", "Z"),
+        "close_utc": scheduled_close.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "history_source": source,
+        "points": points,
+    }
 
 
 # --- Bot control and data ---
@@ -2729,7 +3095,7 @@ def list_accounts(user: User = Depends(get_current_user)):
     if not user.is_admin:
         return {"accounts": [user.username] if (STATE / user.username).exists() or True else []}
 
-    excluded = {"chart_cache", "performance_audit"}
+    excluded = {"chart_cache", "performance_audit", "test", "founders_launch", "ml_research_development"}
     names = set()
     db = {}
     # Folders under state
@@ -2887,12 +3253,17 @@ def active_market(date: Optional[str] = None, user: User = Depends(get_current_u
     else:
         d = active_date
     up_id, dn_id, market = _resolve_market_for_date(d)
+    market_open, _visible_end = _market_window_utc_for_date(datetime.combine(d, datetime.min.time()))
+    scheduled_close = datetime(d.year, d.month, d.day, 12, 0, 0)
+    scheduled_close = ET.localize(scheduled_close) if hasattr(ET, "localize") else scheduled_close.replace(tzinfo=ET)
     return {
         "date": d.isoformat(),
         "active_date": active_date.isoformat(),
         "up_id": up_id,
         "down_id": dn_id,
         "market": market,
+        "open_utc": market_open.isoformat().replace("+00:00", "Z"),
+        "close_utc": scheduled_close.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         "is_active": d == active_date,
     }
 
@@ -3093,10 +3464,11 @@ def polymarket_current_by_slug(slug: str, user: User = Depends(get_current_user)
 @app.get("/api/prices/current")
 def current_prices(user: User = Depends(get_current_user)):
     now = time.time()
-    if _CURRENT_PRICES_CACHE["data"] is not None and now - _CURRENT_PRICES_CACHE["ts"] < _CURRENT_PRICES_TTL:
-        return _CURRENT_PRICES_CACHE["data"]
     d = _active_market_date()
-    up_id, dn_id, market = _resolve_market_for_date(d)
+    up_id, dn_id, _market = _resolve_market_for_date(d)
+    cache_key = (d.isoformat(), str(up_id or ""), str(dn_id or ""))
+    if _CURRENT_PRICES_CACHE["data"] is not None and _CURRENT_PRICES_CACHE.get("key") == cache_key and now - _CURRENT_PRICES_CACHE["ts"] < _CURRENT_PRICES_TTL:
+        return _CURRENT_PRICES_CACHE["data"]
     def _px(tid):
         try:
             bid = clob_price(tid, "sell")
@@ -3127,6 +3499,7 @@ def current_prices(user: User = Depends(get_current_user)):
     result = {"ts": _utc_now_iso(), "date": d.isoformat(), "up": up, "down": dn}
     _CURRENT_PRICES_CACHE["data"] = result
     _CURRENT_PRICES_CACHE["ts"] = now
+    _CURRENT_PRICES_CACHE["key"] = cache_key
     return result
 
 
@@ -3206,12 +3579,14 @@ def _on_startup():
     if _recorder_thread is None or not _recorder_thread.is_alive():
         _recorder_thread = threading.Thread(target=_price_recorder_loop, kwargs={"period_sec": 60.0}, daemon=True)
         _recorder_thread.start()
+    _start_home_account_stats_updater()
     
     # Initialize stats cache immediately so first load is fast
     try:
         fresh_stats = calculate_fresh_stats()
         STATS_CACHE['data'] = fresh_stats
         STATS_CACHE['last_update'] = time.time()
+        STATS_CACHE['pacific_cycle'] = _about_stats_cycle()[0]
         print(f"[INFO] Stats cache initialized: {fresh_stats}")
     except Exception as e:
         print(f"[ERROR] Failed to initialize stats cache: {e}")
@@ -3222,9 +3597,15 @@ def _on_startup():
 @app.on_event("shutdown")
 def _on_shutdown():
     _recorder_stop.set()
+    HOME_ACCOUNT_STATS_STOP.set()
     try:
         if _recorder_thread and _recorder_thread.is_alive():
             _recorder_thread.join(timeout=2.0)
+    except Exception:
+        pass
+    try:
+        if HOME_ACCOUNT_STATS_THREAD and HOME_ACCOUNT_STATS_THREAD.is_alive():
+            HOME_ACCOUNT_STATS_THREAD.join(timeout=2.0)
     except Exception:
         pass
 
@@ -3298,43 +3679,23 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
     name = str(account or user.username).strip()
     if not user.is_admin:
         name = user.username
+    home_snapshot = _stored_home_account_stats(name)
     ledger = STATE / name / "trades.jsonl"
     start = today_noon_et(now_et())
     cost = _position_cost_since(ledger, start)
     d = _active_market_date()
-    up_id, dn_id, _ = _resolve_market_for_date(d)
-    def _mid(t):
-        try: bid = clob_price(t, "sell")
-        except Exception: bid = None
-        try: ask = clob_price(t, "buy")
-        except Exception: ask = None
-        try: bid = float(bid) if bid is not None else None
-        except Exception: bid=None
-        try: ask = float(ask) if ask is not None else None
-        except Exception: ask=None
-        return (bid+ask)/2.0 if (bid and ask) else (ask or bid or 0.0)
-    up_mid = _mid(up_id); dn_mid = _mid(dn_id)
+    quote = _CURRENT_PRICES_CACHE.get("data") or {}
+    cached_prices = quote if quote.get("date") == d.isoformat() else {}
+    def _mid(side):
+        try:
+            return float((cached_prices.get(side) or {}).get("mid") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+    up_mid = _mid("up"); dn_mid = _mid("down")
     up_sz = cost["UP"]["size"]; dn_sz = cost["DOWN"]["size"]
     up_val = up_sz * up_mid; dn_val = dn_sz * dn_mid
     
-    # Get base profit from balance_history.json instead of hardcoded value
     base_profit = 0.0
-    if name.lower() == 'founders':
-        try:
-            from pathlib import Path
-            balance_history_path = Path(__file__).parent.parent / "state" / "balance_history.json"
-            if balance_history_path.exists():
-                with open(balance_history_path, 'r') as f:
-                    balance_history = json.load(f)
-                base_profit = balance_history.get('starting_balances', {}).get('Founders', {}).get('transferred_profit_from_previous_account', 0.0)
-                print(f"  Loaded base profit from balance_history.json: ${base_profit:.2f}")
-            else:
-                # Fallback to environment variable if file doesn't exist
-                base_profit = float(os.environ.get("ORIGINAL_ACCOUNT_PROFIT_BASE", "10.36"))
-                print(f"  Using fallback base profit: ${base_profit:.2f}")
-        except Exception as e:
-            print(f"  Error loading base profit, using fallback: {e}")
-            base_profit = float(os.environ.get("ORIGINAL_ACCOUNT_PROFIT_BASE", "10.36"))
     
     realized = unrealized = total_pnl = 0.0
     holdings_value = None
@@ -3351,7 +3712,6 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
     funder_address = None
     safe_address = None
     try:
-        from balance_checker import get_data_api_positions_pnl
         db = _load_users()
         acct_cfg = _trading_accounts_ref(db)
         target_priv = None
@@ -3391,82 +3751,62 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
             safe_funder = deposit_address
             funder_address = eoa_address
 
-            eoa_total, eoa_parts = _polygon_usdc_balance(eoa_address)
-            eoa_balance = float(eoa_total or 0.0)
-            eoa_usdc_tokens = eoa_parts
-            deposit_total, deposit_parts = _polygon_usdc_balance(deposit_address)
-            deposit_balance = float(deposit_total or 0.0)
-            deposit_usdc_tokens = deposit_parts
-            usdc_balance = eoa_balance + deposit_balance
-            usdc_breakdown = {
-                **{f"EOA {key}": value for key, value in eoa_parts.items()},
-                **{f"Deposit {key}": value for key, value in deposit_parts.items()},
-            }
-
-        if address:
-            # Try authenticated API first for more accurate data
-            if target_priv and target_priv.startswith('0x') and 'REPLACE_WITH_TEST' not in target_priv:
-                try:
-                    from balance_checker import get_polymarket_account_stats_authenticated
-                    # A configured deposit wallet is the CLOB funder and uses
-                    # POLY_1271 (signature type 3), even though its owner
-                    # signs with an ordinary EOA private key.
-                    auth_stats = get_polymarket_account_stats_authenticated(
-                        address,
-                        target_priv,
-                        funder=deposit_address or eoa_address,
-                        signature_type=3 if deposit_address else 0,
-                    )
-                    if auth_stats.get('api_success', False):
-                        realized = float(auth_stats.get('realized_pnl', 0.0) or 0.0)
-                        total_pnl = float(auth_stats.get('total_pnl', realized) or 0.0)
-                        holdings_value = float(auth_stats.get('total_portfolio_value', 0.0) or 0.0)
-                        unrealized = total_pnl - realized
-                    else:
-                        # Fall back to Data API
-                        dp = get_data_api_positions_pnl(address)
-                        realized = float(dp.get('realized_pnl', 0.0) or 0.0)
-                        total_pnl = float(dp.get('cash_pnl', realized) or 0.0)
-                        holdings_value = float(dp.get('current_value', 0.0) or 0.0)
-                        unrealized = total_pnl - realized
-                except Exception:
-                    # Fall back to Data API
-                    dp = get_data_api_positions_pnl(address)
-                    realized = float(dp.get('realized_pnl', 0.0) or 0.0)
-                    total_pnl = float(dp.get('cash_pnl', realized) or 0.0)
-                    holdings_value = float(dp.get('current_value', 0.0) or 0.0)
-                    unrealized = total_pnl - realized
+            wallet_record = _cached_home_wallet(name)
+            if wallet_record:
+                usdc_balance = float(wallet_record.get("wallet_balance") or 0.0)
+                usdc_breakdown = {str(key): float(value) for key, value in (wallet_record.get("wallet_tokens") or {}).items()}
             else:
-                # Use Data API only
-                dp = get_data_api_positions_pnl(address)
-                realized = float(dp.get('realized_pnl', 0.0) or 0.0)
-                total_pnl = float(dp.get('cash_pnl', realized) or 0.0)
-                holdings_value = float(dp.get('current_value', 0.0) or 0.0)
-                unrealized = total_pnl - realized
+                wallet_parts: Dict[str, float] = {}
+                wallet_ok = False
+                for wallet_address in _account_position_addresses(acct):
+                    amount, parts = _polygon_usdc_balance(wallet_address)
+                    if amount is None:
+                        continue
+                    wallet_ok = True
+                    usdc_balance = float(usdc_balance or 0.0) + float(amount)
+                    for symbol, value in parts.items():
+                        wallet_parts[symbol] = wallet_parts.get(symbol, 0.0) + float(value)
+                if wallet_ok and usdc_balance is not None:
+                    _save_home_wallet(name, usdc_balance, wallet_parts)
+                    usdc_breakdown = wallet_parts
     except Exception as e:
-        print(f"Error user summary polymarket pnl: {e}")
-    current_stake = None
-    try:
-        session_path = STATE / name / "session_state.json"
-        session_state = json.loads(session_path.read_text(encoding="utf-8")) if session_path.exists() else {}
-        current_stake = float(session_state.get("session_stake") or 0.0)
-        if current_stake <= 0:
+        print(f"Error user summary account cache: {e}")
+    current_stake = home_snapshot.get("current_stake")
+    if current_stake is None:
+        try:
+            session_path = STATE / name / "session_state.json"
+            session_state = json.loads(session_path.read_text(encoding="utf-8")) if session_path.exists() else {}
+            current_stake = float(session_state.get("session_stake") or 0.0)
+            if current_stake <= 0:
+                current_stake = None
+        except Exception:
             current_stake = None
-    except Exception:
-        current_stake = None
     if current_stake is None and usdc_balance is not None:
         current_stake = max(1.0, float(usdc_balance) * 0.15)
-    # The Home "Total Profit" status is a settled figure.  Polymarket's live
-    # P&L includes today’s open buys and marked positions, so derive this value
-    # from confirmed ledger cash flow before today's ET calendar date instead.
-    closed_cash = _closed_calendar_cash_pnl(
-        _read_jsonl(ledger, limit=50000),
-        now_et().astimezone(ET).date(),
-    )
-    realized = closed_cash["cash_pnl"]
+    # Profit includes confirmed cash flow through the last completed Pacific
+    # market session, not open buys or marked positions from today's session.
+    if home_snapshot.get("profit") is not None:
+        realized = float(home_snapshot["profit"])
+    else:
+        closed_cash = _cash_pnl_before_pacific_market_open(
+            _read_jsonl(ledger, limit=50000),
+            date.min,
+        )
+        realized = closed_cash["cash_pnl"]
     unrealized = 0.0
     total_pnl = realized
-    total_profit = total_pnl + base_profit
+    total_profit = float(home_snapshot.get("profit")) if home_snapshot.get("profit") is not None else total_pnl + base_profit
+    if home_snapshot.get("profit") is None and name.casefold() == "founders":
+        try:
+            founders_cfg = _load_users()
+            founders_account = _find_trading_account(_trading_accounts_ref(founders_cfg), name)
+            active_up, active_down, active_market = _resolve_market_for_date(d)
+            active_slug = str((active_market or {}).get("slug") or "") or None
+            founders_equity = _founders_current_profit(founders_account, active_slug, [str(value) for value in (active_up, active_down) if value]) if founders_account else None
+            if founders_equity is not None:
+                total_profit = founders_equity["profit"]
+        except Exception as exc:
+            print(f"Could not calculate current Founders profit: {exc}")
     display_safe_balance = usdc_balance if usdc_balance is not None else holdings_value
     db = _load_users()
     account_user = db.get(name, {}) if isinstance(db.get(name), dict) else {}

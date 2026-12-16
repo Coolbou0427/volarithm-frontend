@@ -6,7 +6,7 @@ let currentUsername = '';
 // Default to PST if not set
 let userTimezone = 'America/Los_Angeles';
 let marketLiveTimer = null;
-const MARKET_LIVE_REFRESH_MS = 58000;
+const MARKET_LIVE_REFRESH_MS = 30000;
 const MARKET_SERIES_REFRESH_MS = 60000;
 let marketEmbedInFlight = false;
 let marketSeriesCache = null;
@@ -19,10 +19,89 @@ let userStatsRequestId = 0;
 const USER_STATS_CACHE_MS = 15000;
 let sessionAuthenticated = false;
 let viewingAccountSelection = null;
+let tradesRequestId = 0;
+let tradingScheduledState = null;
 
-// The modern workspace is the sole supported interface; the legacy theme has
-// no conditional stylesheet or per-browser toggle.
-try { localStorage.removeItem('volarithm-visual-theme'); } catch (_) {}
+const appearanceKey='volarithm.appearance.v1';
+const appearanceDefaults={layout:'experimental',mode:'system',palette:'harbor'};
+function readAppearance(){
+    try{
+        const saved=JSON.parse(localStorage.getItem(appearanceKey)||'null')||{};
+        return {
+            layout:['original','experimental'].includes(saved.layout)?saved.layout:'experimental',
+            mode:['system','light','dark'].includes(saved.mode)?saved.mode:'system',
+            palette:['harbor','slate','sand'].includes(saved.palette)?saved.palette:'harbor',
+        };
+    }catch{return {...appearanceDefaults};}
+}
+let appearance=readAppearance();
+// Drop the old optional motion preference; all interactive chevrons use full motion.
+try {
+    const saved=JSON.parse(localStorage.getItem(appearanceKey)||'null')||{};
+    if ('motion' in saved) { delete saved.motion; localStorage.setItem(appearanceKey,JSON.stringify(saved)); }
+} catch {}
+function placeAdminCommands(){
+    const target = appearance.layout === 'original'
+        ? document.getElementById('admin-header-command-slot')
+        : document.getElementById('admin-command-list');
+    if (!target) return;
+    ['refresh-stats-btn','shutdown-bot-btn'].forEach((id)=>{
+        const button=document.getElementById(id);
+        if (button && button.parentElement!==target) target.appendChild(button);
+    });
+}
+function applyAboutCopy(){
+    if(appearance.layout==='original') return;
+    const copy={
+        'about-title':'Simple Daily Bitcoin Strategy',
+        'about-intro':'This bot trades on Polymarket. It buys and sells UP or DOWN shares during the day. The goal is steady, repeatable gains using a profitable strategy. This is not financial advice, profit is not guaranteed, and at the end of the day it is gambling.',
+        'about-how-title':'How It Works',
+        'about-how-copy':'The bot watches Bitcoin prices and trades using its strategy. It uses a fraction of each account balance, and confirmed trades appear in the account history.',
+        'about-strategy-title':'Trading Strategy',
+        'about-strategy-copy':'The strategy follows daily UP or DOWN markets for Bitcoin. It responds to price direction and volatility. Historic simulations are useful for research and do not predict future results.',
+        'about-risk-title':'Risk Management',
+        'about-risk-copy':'Positions use only a portion of the trading balance. Losses are possible, including loss of the amount invested. An account holder can pause trading from the Profile page.',
+    };
+    Object.entries(copy).forEach(([id,value])=>{
+        const element=document.getElementById(id);
+        if (element) element.textContent=value;
+    });
+    const signup=document.getElementById('cta-signup');
+    const signin=document.getElementById('cta-login');
+    if (signup) signup.textContent=appearance.layout==='original'?'Sign Up':'Create account';
+    if (signin) signin.textContent=appearance.layout==='original'?'Sign In':'Sign in';
+}
+function applyAppearance(save=true){
+    const root=document.documentElement;
+    const previousLayout=root.dataset.layout || appearance.layout;
+    const resolved=appearance.mode==='system'?(window.matchMedia?.('(prefers-color-scheme: light)').matches?'light':'dark'):appearance.mode;
+    root.dataset.layout=appearance.layout; root.dataset.mode=resolved; root.dataset.modePreference=appearance.mode; root.dataset.palette=appearance.palette; root.dataset.corners='square';
+    placeAdminCommands();
+    applyAboutCopy();
+    document.querySelectorAll('input[name="live-layout"]').forEach(input=>input.checked=input.value===appearance.layout);
+    document.querySelectorAll('input[name="live-mode"]').forEach(input=>input.checked=input.value===appearance.mode);
+    document.querySelectorAll('input[name="live-palette"]').forEach(input=>input.checked=input.value===appearance.palette);
+    const summary=document.getElementById('appearance-summary');
+    if(summary) summary.textContent=`${appearance.layout[0].toUpperCase()+appearance.layout.slice(1)} · ${appearance.palette[0].toUpperCase()+appearance.palette.slice(1)} · ${resolved[0].toUpperCase()+resolved.slice(1)}`;
+    const button=document.getElementById('appearance-button');
+    if(button) button.setAttribute('aria-label',`Appearance, ${appearance.layout}, ${appearance.palette}, ${resolved}`);
+    const meta=document.querySelector('meta[name="theme-color"]'); if(meta) meta.content=getComputedStyle(root).getPropertyValue('--bg').trim()||'#0B111A';
+    if(save){try{localStorage.setItem(appearanceKey,JSON.stringify(appearance));}catch{}}
+    if(save && previousLayout!==appearance.layout) window.location.reload();
+}
+applyAppearance(false);
+const appearanceDialog=document.getElementById('appearance-dialog');
+document.getElementById('appearance-button')?.addEventListener('click',()=>appearanceDialog?.showModal());
+document.getElementById('polymarket-embed-host')?.addEventListener('click',(event)=>{
+    if (!event.target.closest('.market-retry')) return;
+    stopMarketLiveUpdates();
+    updatePolymarketEmbed({showLoading:true,setupLive:true,allowFastPath:false}).catch(()=>{});
+});
+document.querySelectorAll('input[name="live-layout"]').forEach(input=>input.addEventListener('change',()=>{appearance.layout=input.value;applyAppearance();}));
+document.querySelectorAll('input[name="live-mode"]').forEach(input=>input.addEventListener('change',()=>{appearance.mode=input.value;applyAppearance();}));
+document.querySelectorAll('input[name="live-palette"]').forEach(input=>input.addEventListener('change',()=>{appearance.palette=input.value;applyAppearance();}));
+appearanceDialog?.querySelector('[data-close]')?.addEventListener('click',()=>appearanceDialog.close());
+window.matchMedia?.('(prefers-color-scheme: light)').addEventListener?.('change',()=>{if(appearance.mode==='system')applyAppearance(false);});
 
 // Close both dropdown menus (hamburger and user) and reset caret state
 function closeMenus(){
@@ -31,6 +110,7 @@ function closeMenus(){
     const ham = document.getElementById('nav-hamburger');
     if (userDrop) userDrop.classList.add('hidden');
     if (userWrap) userWrap.classList.remove('open');
+    document.getElementById('user-menu-btn')?.setAttribute('aria-expanded','false');
     if (ham) ham.classList.add('hidden');
 }
 
@@ -130,6 +210,15 @@ function show(page) {
         }
         el.removeAttribute('data-loading');
     });
+    const activeNavId = target?.id === 'page-user' ? 'nav-user' : target?.id === 'page-admin' ? 'nav-admin' : target?.id === 'page-home' ? 'nav-home' : '';
+    ['nav-home','nav-user','nav-admin'].forEach((id)=>{
+        const link = document.getElementById(id);
+        if (!link) return;
+        const active = id === activeNavId;
+        link.classList.toggle('active', active);
+        if (active) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+    });
 }
 // Simple routers for both path and hash (support deep links and older hashes)
 function routeFromLocation(){
@@ -223,14 +312,17 @@ btn.addEventListener('click', (e)=>{
     drop.classList.toggle('hidden');
     // Toggle open class for caret rotation
     const wrap = document.getElementById('user-menu');
-    if (wrap){ wrap.classList.toggle('open', !drop.classList.contains('hidden')); }
+    const expanded = !drop.classList.contains('hidden');
+    btn.setAttribute('aria-expanded',String(expanded));
+    if (wrap){ wrap.classList.toggle('open', expanded); }
 });
 document.addEventListener('click', (e)=>{
     if (!drop.classList.contains('hidden')){
-        if (!drop.contains(e.target) && e.target !== btn){
+        if (!drop.contains(e.target) && !btn.contains(e.target)){
             drop.classList.add('hidden');
             const wrap = document.getElementById('user-menu');
             if (wrap){ wrap.classList.remove('open'); }
+            btn.setAttribute('aria-expanded','false');
         }
     }
 });
@@ -240,12 +332,20 @@ $('#menu-profile')?.addEventListener('click', ()=>{
     drop.classList.add('hidden');
     const wrap = document.getElementById('user-menu');
     if (wrap){ wrap.classList.remove('open'); }
+    btn.setAttribute('aria-expanded','false');
 });
 $('#menu-logout')?.addEventListener('click', ()=>{
     doLogout();
     drop.classList.add('hidden');
     const wrap = document.getElementById('user-menu');
     if (wrap){ wrap.classList.remove('open'); }
+    btn.setAttribute('aria-expanded','false');
+});
+document.addEventListener('keydown',(event)=>{
+    if (event.key !== 'Escape' || drop.classList.contains('hidden')) return;
+    drop.classList.add('hidden');
+    document.getElementById('user-menu')?.classList.remove('open');
+    btn.setAttribute('aria-expanded','false');
 });
 })();
 
@@ -386,8 +486,7 @@ async function postLogin(){
     const uname = currentUsername || 'user';
     $('#user-menu-name').textContent = uname;
     $('#user-menu').classList.remove('hidden');
-    // The modern About page keeps its strategy visual while the classic layout
-    // still hides the sign-up panel through its authenticated CSS rule.
+    // Keep the public strategy overview available after sign in.
     $('#nav-user').classList.remove('hidden');
     if (isAdmin) $('#nav-admin').classList.remove('hidden');
 
@@ -425,8 +524,30 @@ async function postLogin(){
     if (isAdmin) loadAdmin();
 }
 
+async function refreshAdminStatus(){
+    const indicator=document.getElementById('bot-status-indicator');
+    if (!indicator) return;
+    try{
+        const [statusResponse,controlResponse]=await Promise.all([
+            fetch('/api/bot/status',{headers:authHeaders()}),
+            fetch('/api/control',{headers:authHeaders()}),
+        ]);
+        if (!statusResponse.ok || !controlResponse.ok) throw new Error('Status unavailable');
+        const [status,control]=await Promise.all([statusResponse.json(),controlResponse.json()]);
+        const label=control.pause_after_current_cycle
+            ? 'Scheduled pause'
+            : status.running ? 'Running' : 'Stopped';
+        indicator.textContent=label;
+        indicator.dataset.state=control.pause_after_current_cycle?'scheduled':status.running?'running':'stopped';
+    }catch{
+        indicator.textContent='Status unavailable';
+        indicator.dataset.state='unavailable';
+    }
+}
+
 // Minimal admin loader (fetches stats and populates prior-days table)
 async function loadAdmin(){
+    refreshAdminStatus();
     try{
         const r = await fetch('/api/history/daily', {headers: authHeaders()});
         const js = await r.json().catch(()=>({days:[]}));
@@ -440,7 +561,7 @@ async function loadAdmin(){
             // Format P&L with color coding
             const pnl = Number(d.pnl_pct);
             if (!Number.isFinite(pnl)) {
-                td2.textContent = '—';
+                td2.textContent = 'N/A';
             } else {
                 td2.textContent = pnl.toFixed(2) + '%';
             }
@@ -477,6 +598,42 @@ function initAdminControls() {
     const adminRoot = document.getElementById('page-admin');
     if (adminRoot && adminRoot.dataset.inited === '1') return;
     if (adminRoot) adminRoot.dataset.inited = '1';
+    const addButton = document.getElementById('admin-add-account');
+    addButton?.addEventListener('click', ()=>document.getElementById('dlg-add-trading-account')?.showModal());
+    const addForm = document.getElementById('add-trading-account-form');
+    addForm?.addEventListener('submit', async (event)=>{
+        event.preventDefault();
+        const name = document.getElementById('new-trading-account-name')?.value.trim();
+        const funder = document.getElementById('new-trading-account-funder')?.value.trim();
+        const hint = document.getElementById('add-trading-account-hint');
+        const submit = addForm.querySelector('[type="submit"]');
+        if (!name || !funder) { if (hint) hint.textContent = 'Enter an account name and funder address.'; return; }
+        if (submit) submit.disabled = true;
+        if (hint) hint.textContent = '';
+        try {
+            const response = await fetch('/api/trading/accounts', {method:'POST', headers:{'Content-Type':'application/json', ...authHeaders()}, body:JSON.stringify({name, funder, enabled:false})});
+            const result = await response.json().catch(()=>({}));
+            if (!response.ok) throw new Error(result.detail || 'Could not add account');
+            document.getElementById('dlg-add-trading-account')?.close();
+            addForm.reset();
+            showToast(`${name} added. Admin approval is still required.`, 'success');
+            await loadAdminTradingAccounts();
+        } catch (error) {
+            if (hint) hint.textContent = error.message || 'Could not add account';
+        } finally { if (submit) submit.disabled = false; }
+    });
+
+    const accountList = document.getElementById('trading-accounts-list');
+    accountList?.addEventListener('click', (event)=>{
+        const toggle = event.target.closest('.ta-account-details-toggle');
+        if (!toggle || !accountList.contains(toggle)) return;
+        const item = toggle.closest('.trading-account-item');
+        const details = item?.querySelector('.ta-account-details');
+        if (!details) return;
+        const expanded = toggle.getAttribute('aria-expanded') === 'true';
+        toggle.setAttribute('aria-expanded', String(!expanded));
+        details.hidden = expanded;
+    });
     // Emergency Shutdown
     const shutdownBtn = $('#shutdown-bot-btn');
     const emergencyDlg = $('#dlg-emergency');
@@ -489,10 +646,7 @@ function initAdminControls() {
                 if (!r.ok) throw new Error((await r.json()).detail || 'Failed to shutdown bot');
                 showToast('Bot shutdown initiated.', 'success');
                 emergencyDlg.close();
-                const indicator = $('#bot-status-indicator');
-                if(indicator) {
-                    indicator.textContent = 'Shutdown';
-                }
+                await refreshAdminStatus();
             } catch (err) {
                 showToast(err.message, 'error');
             }
@@ -507,8 +661,7 @@ function initAdminControls() {
                 const js = await r.json().catch(()=>({}));
                 if (!r.ok) throw new Error(js.detail || 'Could not schedule the pause');
                 showToast('The current market cycle will finish, then trading will pause.', 'success', 4200);
-                const indicator = $('#bot-status-indicator');
-                if (indicator) indicator.textContent = 'Pausing After Today';
+                await refreshAdminStatus();
             } catch (err) {
                 showToast(err.message || 'Could not schedule the pause', 'error');
             }
@@ -523,8 +676,7 @@ function initAdminControls() {
                 const js = await r.json().catch(()=>({}));
                 if (!r.ok) throw new Error(js.detail || 'Could not resume trading');
                 showToast('Trading is enabled for the next market cycle.', 'success');
-                const indicator = $('#bot-status-indicator');
-                if (indicator) indicator.textContent = 'Running';
+                await refreshAdminStatus();
             } catch (err) {
                 showToast(err.message || 'Could not resume trading', 'error');
             }
@@ -535,10 +687,12 @@ function initAdminControls() {
     function initSegControl(groupId) {
         const group = $(groupId);
         if (!group) return;
+        group.querySelectorAll('.seg-btn').forEach(btn=>btn.setAttribute('aria-pressed',btn.classList.contains('active')?'true':'false'));
         group.addEventListener('click', (e) => {
             if (e.target.classList.contains('seg-btn')) {
-                $$(`${groupId} .seg-btn`).forEach(btn => btn.classList.remove('active'));
+                $$(`${groupId} .seg-btn`).forEach(btn => {btn.classList.remove('active');btn.setAttribute('aria-pressed','false');});
                 e.target.classList.add('active');
+                e.target.setAttribute('aria-pressed','true');
             }
         });
     }
@@ -549,9 +703,9 @@ function initAdminControls() {
     function setSegActive(groupId, value){
         const group = $(groupId); if (!group) return;
         const btns = $$(groupId + ' .seg-btn');
-        btns.forEach(b => b.classList.remove('active'));
+        btns.forEach(b => {b.classList.remove('active');b.setAttribute('aria-pressed','false');});
         const match = btns.find(b => String(b.dataset.value) === String(value));
-        if (match) match.classList.add('active');
+        if (match) {match.classList.add('active');match.setAttribute('aria-pressed','true');}
     }
 
     // Fetch current control state and reflect in UI (best-effort)
@@ -570,7 +724,7 @@ function initAdminControls() {
                 setSegActive('#stake-group', allowed.has(sm) ? sm : '1');
                 const indicator = $('#bot-status-indicator');
                 if (indicator && cj.pause_after_current_cycle) {
-                    indicator.textContent = 'Pausing After Today';
+                    indicator.textContent = 'Scheduled pause';
                 }
             }
         } catch {}
@@ -642,32 +796,16 @@ function initAdminControls() {
 function setMarketHostLoading(host){
     host.dataset.marketLoading = '1';
     host.dataset.marketLoadingStart = String(Date.now());
-    if (!document.getElementById('market-loader-inline-keyframes')){
-        const st = document.createElement('style');
-        st.id = 'market-loader-inline-keyframes';
-        st.textContent = `
-            @keyframes marketSkelShift {
-                0% { background-position: 200% 0; }
-                100% { background-position: -200% 0; }
-            }
-        `;
-        document.head.appendChild(st);
-    }
+    host.setAttribute('aria-busy','true');
     host.innerHTML = `
-        <div class="market-loading-skeleton" aria-hidden="true" style="position:absolute;inset:0;border-radius:8px;background:linear-gradient(90deg, rgba(255,255,255,.06) 25%, rgba(255,255,255,.16) 50%, rgba(255,255,255,.06) 75%);background-size:200% 100%;animation:marketSkelShift 1.15s linear infinite;z-index:0;"></div>
-        <div class="market-skel-card" aria-hidden="true" style="position:absolute;inset:12px 14px;display:flex;flex-direction:column;gap:10px;z-index:1;">
-            <div class="market-skel-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                <div class="market-skel-pill w-40" style="height:14px;width:40%;border-radius:8px;background:linear-gradient(90deg, rgba(255,255,255,.18) 20%, rgba(255,255,255,.36) 50%, rgba(255,255,255,.18) 80%);background-size:220% 100%;animation:marketSkelShift 1.15s ease-in-out infinite;"></div>
-                <div class="market-skel-pill w-12" style="height:14px;width:12%;border-radius:8px;background:linear-gradient(90deg, rgba(255,255,255,.18) 20%, rgba(255,255,255,.36) 50%, rgba(255,255,255,.18) 80%);background-size:220% 100%;animation:marketSkelShift 1.15s ease-in-out infinite;"></div>
-            </div>
-            <div class="market-skel-pill w-28" style="height:14px;width:28%;border-radius:8px;background:linear-gradient(90deg, rgba(255,255,255,.18) 20%, rgba(255,255,255,.36) 50%, rgba(255,255,255,.18) 80%);background-size:220% 100%;animation:marketSkelShift 1.15s ease-in-out infinite;"></div>
-            <div class="market-skel-graph" style="flex:1;min-height:180px;border-radius:10px;background:linear-gradient(90deg, rgba(255,255,255,.12) 20%, rgba(255,255,255,.26) 50%, rgba(255,255,255,.12) 80%);background-size:220% 100%;animation:marketSkelShift 1.15s ease-in-out infinite;"></div>
-            <div class="market-skel-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                <div class="market-skel-pill w-16" style="height:14px;width:16%;border-radius:8px;background:linear-gradient(90deg, rgba(255,255,255,.18) 20%, rgba(255,255,255,.36) 50%, rgba(255,255,255,.18) 80%);background-size:220% 100%;animation:marketSkelShift 1.15s ease-in-out infinite;"></div>
-                <div class="market-skel-pill w-16" style="height:14px;width:16%;border-radius:8px;background:linear-gradient(90deg, rgba(255,255,255,.18) 20%, rgba(255,255,255,.36) 50%, rgba(255,255,255,.18) 80%);background-size:220% 100%;animation:marketSkelShift 1.15s ease-in-out infinite;"></div>
-            </div>
+        <div class="market-loading-skeleton" aria-hidden="true"></div>
+        <div class="market-skel-card" aria-hidden="true">
+            <div class="market-skel-row"><div class="market-skel-pill w-40"></div><div class="market-skel-pill w-12"></div></div>
+            <div class="market-skel-pill w-28"></div>
+            <div class="market-skel-graph"></div>
+            <div class="market-skel-row"><div class="market-skel-pill w-16"></div><div class="market-skel-pill w-16"></div></div>
         </div>
-        <div class="market-loading-text" style="position:relative;z-index:2;color:#c6d8f3;font-size:13px;font-weight:600;text-shadow:0 1px 0 rgba(0,0,0,.25);pointer-events:none;">Loading market...</div>
+        <span class="sr-only" role="status">Loading today’s market</span>
     `;
 }
 
@@ -686,6 +824,7 @@ function clearMarketLoadingState(host){
     if (!host) return;
     delete host.dataset.marketLoading;
     delete host.dataset.marketLoadingStart;
+    host.setAttribute('aria-busy','false');
 }
 
 function withLatestCurrentPoint(series, cur){
@@ -701,8 +840,14 @@ function withLatestCurrentPoint(series, cur){
     if (down === null && up !== null) down = 1 - up;
     // If still missing, don't inject a fake 0% point.
     if (up === null || down === null) return { points };
+    const quoteTsRaw = cur?.ts;
+    const quoteTs = toFiniteNumber(quoteTsRaw);
+    const quoteDate = quoteTs !== null
+        ? new Date(quoteTs < 1e12 ? quoteTs * 1000 : quoteTs)
+        : (typeof quoteTsRaw === 'string' ? new Date(quoteTsRaw) : null);
+    if (!quoteDate || !Number.isFinite(quoteDate.getTime())) return {points};
     points.push({
-        ts: new Date().toISOString(),
+        ts: quoteDate.toISOString(),
         up,
         down,
     });
@@ -710,6 +855,7 @@ function withLatestCurrentPoint(series, cur){
 }
 
 function toFiniteNumber(v){
+    if (v === null || v === undefined || v === '') return null;
     const n = Number(v);
     return Number.isFinite(n) ? n : null;
 }
@@ -724,7 +870,7 @@ function normalizedMid(cur, side){
 function currentLooksUsable(cur){
     const up = normalizedMid(cur, 'up');
     const down = normalizedMid(cur, 'down');
-    return (up !== null && up > 0) || (down !== null && down > 0);
+    return (up !== null && up >= 0 && up <= 1) || (down !== null && down >= 0 && down <= 1);
 }
 
 async function fetchPolymarketEventBySlug(slug) {
@@ -758,9 +904,13 @@ function parseJsonArrayMaybe(v){
 function findGammaMarketBySlug(eventPayload, slug){
     if (!eventPayload || typeof eventPayload !== 'object') return null;
     const list = Array.isArray(eventPayload?.markets) ? eventPayload.markets : [];
-    if (!list.length) return null;
-    const exact = list.find((m)=> String(m?.slug || '').trim() === String(slug || '').trim());
-    return exact || list[0] || null;
+    const target = String(slug || '').trim();
+    if (!target) return null;
+    const exact = list.find((m)=> String(m?.slug || '').trim() === target);
+    if (exact) return exact;
+    if (String(eventPayload?.market?.slug || '').trim() === target) return eventPayload.market;
+    if (String(eventPayload?.slug || '').trim() === target && (eventPayload?.outcomes || eventPayload?.outcomePrices)) return eventPayload;
+    return null;
 }
 
 function currentFromGammaEvent(eventPayload, slug){
@@ -892,21 +1042,28 @@ function renderPredictionMarketCard(host, slug, payload){
     `;
 }
 
-function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
+function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, livePrice=true){
+    const originalLayout = document.documentElement.dataset.layout === 'original';
     const title = String(active?.market?.question || active?.market?.title || slug || "Today's market").trim();
     const marketUrl = `https://polymarket.com/event/${encodeURIComponent(slug)}`;
-    const upMid = Number(prices?.up?.mid);
+    const downMid = normalizedMid(prices,'down');
+    const upMid = normalizedMid(prices,'up') ?? (downMid === null ? null : 1 - downMid);
     if (!Number.isFinite(upMid)) {
         throw new Error('Missing or invalid up.mid price');
     }
     const upPct = Math.max(0, Math.min(100, upMid > 1 ? upMid : (upMid * 100)));
-    const rawBtcMove = Number(btcChange?.change);
-    const hasBtcMove = Number.isFinite(rawBtcMove);
+    const rawBtcMove = toFiniteNumber(btcChange?.change);
+    const hasBtcMove = rawBtcMove !== null;
+    const btcMoveAmount = hasBtcMove ? `$${Math.abs(rawBtcMove).toLocaleString(undefined, {maximumFractionDigits:0})}` : '';
+    const btcDirection = rawBtcMove < 0 ? 'down' : 'up';
     const btcMoveText = hasBtcMove
-        ? `BTC ${rawBtcMove >= 0 ? '+' : '-'}$${Math.abs(rawBtcMove).toLocaleString(undefined, {maximumFractionDigits:0})}`
+        ? originalLayout
+            ? `BTC ${rawBtcMove >= 0 ? '+' : '-'}${btcMoveAmount}`
+            : `<span class="ym-btc-label" aria-hidden="true">BTC</span><svg class="ym-btc-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5.5 8.5 10 4l4.5 4.5" /></svg><span>${btcMoveAmount}</span>`
         : 'BTC move unavailable';
 
     const pts = Array.isArray(daySeries?.points) ? daySeries.points : [];
+    const safeTitle = title.replace(/[&<>"']/g, (char)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
     const nowMs = Date.now();
     const normalized = pts
         .map((p)=>{
@@ -933,6 +1090,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
     const PAD_B = 26;
     const PAD_L = 8;
     const PAD_R = 58;
+    const experimentalChart = document.documentElement.dataset.layout === 'experimental';
     const minY = 0;
     const maxY = 100;
     const n = normalized.length;
@@ -950,6 +1108,8 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
     function marketStartMs(){
         // Align with backend/Yahoo market-day roll:
         // market date D starts at noon ET on D-1 and runs until noon ET on D.
+        const suppliedOpen = Date.parse(String(active?.open_utc || active?.market?.open_utc || ''));
+        if (Number.isFinite(suppliedOpen)) return suppliedOpen;
         const activeDate = String(active?.date || '');
         const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(activeDate);
         const tz = 'America/New_York';
@@ -959,13 +1119,21 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
             const p = tzParts(tz, now);
             let noon = utcMsForWall(tz, p.year, p.month - 1, p.day, 12, 0, 0);
             if (now.getTime() < noon) noon -= (24 * 60 * 60 * 1000);
-            return noon - (24 * 60 * 60 * 1000);
+            const prior = new Date(p.year, p.month - 1, p.day - 1);
+            return utcMsForWall(tz, prior.getFullYear(), prior.getMonth(), prior.getDate(), 12, 0, 0);
         }
         const year = Number(m[1]);
         const month = Number(m[2]);
         const day = Number(m[3]);
-        const marketDayNoon = utcMsForWall(tz, year, month - 1, day, 12, 0, 0);
-        return marketDayNoon - (24 * 60 * 60 * 1000);
+        const startDate = new Date(Date.UTC(year, month - 1, day - 1));
+        return utcMsForWall(tz, startDate.getUTCFullYear(), startDate.getUTCMonth(), startDate.getUTCDate(), 12, 0, 0);
+    }
+
+    function marketCloseLabel(){
+        const match=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(active?.date||''));
+        if (!match) return '12:00 PM ET';
+        const closeMs=utcMsForWall('America/New_York',Number(match[1]),Number(match[2])-1,Number(match[3]),12,0,0);
+        return new Date(closeMs).toLocaleTimeString([], {timeZone:userTimezone||'America/Los_Angeles',hour:'numeric',minute:'2-digit',timeZoneName:'short'});
     }
 
     function rangeBounds(){
@@ -978,15 +1146,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
     function pointsForRange(){
         if (!n){
             const b = rangeBounds();
-            // Keep a real, inspectable baseline visible while the recorder is
-            // warming up or a refresh temporarily returns no historical rows.
-            return {
-                points: [
-                    { ts: new Date(b.startMs).toISOString(), t: b.startMs, up: upPct },
-                    { ts: new Date(b.endMs).toISOString(), t: b.endMs, up: upPct },
-                ],
-                ...b,
-            };
+            return { points: [], ...b };
         }
         const b = rangeBounds();
         const window = normalized.filter((p)=>p.t >= b.startMs && p.t <= (b.endMs + 60 * 1000));
@@ -999,9 +1159,8 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
         return d.toLocaleTimeString([], { ...opts, hour:'numeric' }).replace(':00','');
     }
 
-    function hoverTime(ts){
-        return new Date(ts).toLocaleString([], { timeZone: (userTimezone || 'America/Los_Angeles'), month:'short', day:'numeric', hour:'numeric', minute:'2-digit' });
-    }
+    const hoverFormatter = new Intl.DateTimeFormat([], { timeZone: (userTimezone || 'America/Los_Angeles'), month:'short', day:'numeric', hour:'numeric', minute:'2-digit' });
+    function hoverTime(ts){ return hoverFormatter.format(ts); }
 
     function chartMarkup(data, bounds){
         const m = data.length;
@@ -1010,70 +1169,57 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
         const xForTs = (ts)=>{
             const t = Math.max(startMs, Math.min(endMs, Number(ts) || startMs));
             const ratio = (t - startMs) / Math.max(1, endMs - startMs);
-            return Math.round(PAD_L + ratio * (W - PAD_L - PAD_R));
+            return PAD_L + ratio * (W - PAD_L - PAD_R);
         };
         const path = m ? data.map((p, i)=>`${i===0?'M':'L'}${xForTs(p.t)},${toY(p.up)}`).join(' ') : '';
         const lastX = m ? xForTs(data[m - 1].t) : xForTs(endMs);
         const lastY = m ? toY(data[m - 1].up) : toY(upPct);
-        const ticks = [0, .2, .4, .6, .8, 1].map((r)=>{
+        const yTicks = experimentalChart ? [100,75,50,25,0] : [100,80,60,40,20,0];
+        const gridMarkup = yTicks.map((value)=>`<line x1="${PAD_L}" y1="${toY(value)}" x2="${W-PAD_R}" y2="${toY(value)}" class="ym-grid${experimentalChart&&value===50?' ym-grid-mid':''}"></line>`).join('');
+        const svgYLabels = experimentalChart ? '' : yTicks.map((value)=>`<text x="${W-PAD_R+8}" y="${toY(value)+4}" class="ym-ylabel">${value}%</text>`).join('');
+        const htmlYLabels = experimentalChart ? `<div class="ym-ylabels" aria-hidden="true">${yTicks.map((value)=>`<span style="top:${(toY(value)/H)*100}%">${value}%</span>`).join('')}</div>` : '';
+        const tickRatios = [0, .375, .75, 1];
+        const ticks = tickRatios.map((r)=>{
             const ts = startMs + r * (endMs - startMs);
-            return labelFor(ts);
+            return r === 1 && active?.is_active !== false ? 'Now' : labelFor(ts);
         });
         return `
             <div class="ym-graph-stage" id="ym-graph-stage">
                 <svg class="ym-graph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Market probability graph">
-                    <line x1="${PAD_L}" y1="${toY(100)}" x2="${W-PAD_R}" y2="${toY(100)}" class="ym-grid"></line>
-                    <line x1="${PAD_L}" y1="${toY(80)}" x2="${W-PAD_R}" y2="${toY(80)}" class="ym-grid"></line>
-                    <line x1="${PAD_L}" y1="${toY(60)}" x2="${W-PAD_R}" y2="${toY(60)}" class="ym-grid"></line>
-                    <line x1="${PAD_L}" y1="${toY(40)}" x2="${W-PAD_R}" y2="${toY(40)}" class="ym-grid"></line>
-                    <line x1="${PAD_L}" y1="${toY(20)}" x2="${W-PAD_R}" y2="${toY(20)}" class="ym-grid"></line>
-                    <line x1="${PAD_L}" y1="${toY(0)}" x2="${W-PAD_R}" y2="${toY(0)}" class="ym-grid"></line>
+                    ${gridMarkup}
                     ${path ? `<path d="${path}" class="ym-line up"></path>` : ''}
-                    <circle cx="${lastX}" cy="${lastY}" r="3.4" class="ym-point"></circle>
-                    <text x="${W-PAD_R+8}" y="${toY(100)+4}" class="ym-ylabel">100%</text>
-                    <text x="${W-PAD_R+8}" y="${toY(80)+4}" class="ym-ylabel">80%</text>
-                    <text x="${W-PAD_R+8}" y="${toY(60)+4}" class="ym-ylabel">60%</text>
-                    <text x="${W-PAD_R+8}" y="${toY(40)+4}" class="ym-ylabel">40%</text>
-                    <text x="${W-PAD_R+8}" y="${toY(20)+4}" class="ym-ylabel">20%</text>
-                    <text x="${W-PAD_R+8}" y="${toY(0)+4}" class="ym-ylabel">0%</text>
+                    ${svgYLabels}
                 </svg>
+                ${m ? `<span class="ym-current-point" aria-hidden="true" style="left:${(lastX/W)*100}%;top:${(lastY/H)*100}%"></span>` : ''}
+                ${htmlYLabels}
                 <div class="ym-hover-line hidden" id="ym-hover-line"></div>
                 <div class="ym-hover-dot hidden" id="ym-hover-dot"></div>
                 <div class="ym-tooltip hidden" id="ym-tooltip"></div>
+                ${m ? '' : `<div class="ym-chart-empty">${livePrice ? 'Price history unavailable · latest quote shown above' : 'No price history is available yet'}</div>`}
             </div>
             <div class="ym-xlabels">
-                <span>${ticks[0]}</span>
-                <span>${ticks[1]}</span>
-                <span>${ticks[2]}</span>
-                <span>${ticks[3]}</span>
-                <span>${ticks[4]}</span>
-                <span>${ticks[5]}</span>
+                ${experimentalChart ? ticks.map((tick,i)=>`<span style="left:${tickRatios[i]*100}%">${tick}</span>`).join('') : ticks.map((tick)=>`<span>${tick}</span>`).join('')}
             </div>
-            <div class="ym-axis-caption">Market day starts ${ticks[0]}</div>
+            <div class="ym-market-foot"><span>${active?.market?.historySource === 'local' && normalized.length ? `Partial history since ${new Date(normalized[0].t).toLocaleTimeString([], {timeZone:userTimezone || 'America/Los_Angeles',hour:'numeric',minute:'2-digit',timeZoneName:'short'})}` : active?.market?.historySource === 'polymarket-stale' ? 'History refresh delayed · showing saved observations' : `Daily market · closes ${marketCloseLabel()}`}</span><span class="ym-market-state">${active?.market?.closed ? 'Market closed' : 'Market open'}</span></div>
         `;
     }
 
+    const sourceLink = document.querySelector('.market-source');
+    if (sourceLink){ sourceLink.href = marketUrl; sourceLink.textContent = 'View on Polymarket ↗'; }
     host.innerHTML = `
         <div class="yahoo-market-card yahoo-graph-card">
-            <div class="ym-brand-row">
-                <a class="ym-brand" href="${marketUrl}" target="_blank" rel="noopener" aria-label="Open Polymarket">
-                    <span>Polymarket</span>
-                </a>
-                <a class="ym-market-link" href="${marketUrl}" target="_blank" rel="noopener">View Market <span aria-hidden="true">›</span></a>
-            </div>
             <div class="ym-market-title-row">
                 <span class="ym-bitcoin" aria-hidden="true">₿</span>
-                <a class="ym-market-title" href="${marketUrl}" target="_blank" rel="noopener">${title}</a>
+                <a class="ym-market-title" href="${marketUrl}" target="_blank" rel="noopener">${safeTitle}</a>
             </div>
             <div class="ym-topline">
                 <div class="ym-legend">
                     <span class="ym-dot"></span>
                     <span class="ym-main" id="ym-main">${upPct.toFixed(0)}% chance</span>
-                    <span class="ym-delta pos" id="ym-delta">+0.0%</span>
+                    <span class="ym-delta hidden" id="ym-delta"></span>
                 </div>
-                <span class="ym-btc-move ${hasBtcMove && rawBtcMove < 0 ? 'neg' : 'pos'}">${btcMoveText}</span>
+                <span class="ym-btc-move ${hasBtcMove && rawBtcMove < 0 ? 'neg' : 'pos'}" ${hasBtcMove ? `aria-label="Bitcoin ${btcDirection} ${btcMoveAmount}"` : ''}>${btcMoveText}</span>
             </div>
-            <div class="ym-mini-title">${title}</div>
             <div class="ym-graph-wrap" id="ym-graph-wrap"></div>
         </div>
     `;
@@ -1091,34 +1237,32 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
 
         const startMs = Number(bounds?.startMs || Date.now() - 3600000);
         const endMs = Math.max(startMs + 1000, Number(bounds?.endMs || Date.now()));
-        const xForTs = (ts)=>{
-            const t = Math.max(startMs, Math.min(endMs, Number(ts) || startMs));
-            const ratio = (t - startMs) / Math.max(1, endMs - startMs);
-            return Math.round(PAD_L + ratio * (W - PAD_L - PAD_R));
-        };
+        let pointerFrame = 0;
+        let pendingPointer = null;
         const hideHover = ()=>{
+            if (pointerFrame) cancelAnimationFrame(pointerFrame);
+            pointerFrame = 0;
+            pendingPointer = null;
             line.classList.add('hidden');
             dot.classList.add('hidden');
             tip.classList.add('hidden');
         };
-        const showHover = (evt)=>{
+        const drawHover = ()=>{
+            pointerFrame = 0;
+            if (!pendingPointer) return;
+            const {clientX,clientY}=pendingPointer;
             const rect = stage.getBoundingClientRect();
             if (!rect.width || !rect.height) return;
             const plotLeft = (PAD_L / W) * rect.width;
             const plotRight = ((W - PAD_R) / W) * rect.width;
-            const x = Math.max(plotLeft, Math.min(plotRight, evt.clientX - rect.left));
-            let nearest = 0;
-            let nearestDist = Infinity;
-            for (let i = 0; i < data.length; i++){
-                const px = (xForTs(data[i].t) / W) * rect.width;
-                const d = Math.abs(px - x);
-                if (d < nearestDist){
-                    nearest = i;
-                    nearestDist = d;
-                }
-            }
+            const x = Math.max(plotLeft, Math.min(plotRight, clientX - rect.left));
+            const ratio = (x - plotLeft) / Math.max(1, plotRight - plotLeft);
+            const targetTs = startMs + ratio * (endMs - startMs);
+            let low=0,high=data.length-1;
+            while(low<high){const mid=(low+high)>>1;if(data[mid].t<targetTs)low=mid+1;else high=mid;}
+            const nearest=low>0&&Math.abs(data[low-1].t-targetTs)<=Math.abs(data[low].t-targetTs)?low-1:low;
             const p = data[nearest];
-            const px = (xForTs(p.t) / W) * rect.width;
+            const px = plotLeft + ((p.t-startMs)/Math.max(1,endMs-startMs))*(plotRight-plotLeft);
             const py = (toY(p.up) / H) * rect.height;
             const upValue = pctValue(p.up);
             const stamp = hoverTime(p.t);
@@ -1127,35 +1271,38 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange){
             dot.style.left = `${px}px`;
             dot.style.top = `${py}px`;
             tip.textContent = `${stamp}  ${upValue.toFixed(2)}%`;
-            const tipPad = 12;
-            const tipWidth = Math.max(120, tip.offsetWidth || 140);
-            const left = Math.max(tipPad, Math.min(rect.width - tipWidth - tipPad, px - (tipWidth / 2)));
-            tip.style.left = `${left}px`;
+            tip.style.left = `${Math.max(92,Math.min(rect.width-92,px))}px`;
+            tip.style.transform = 'translateX(-50%)';
             tip.style.top = `8px`;
 
             line.classList.remove('hidden');
             dot.classList.remove('hidden');
             tip.classList.remove('hidden');
         };
-        stage.addEventListener('mousemove', showHover);
-        stage.addEventListener('mouseenter', showHover);
+        const queueHover = (evt)=>{
+            pendingPointer={clientX:evt.clientX,clientY:evt.clientY};
+            if(!pointerFrame) pointerFrame=requestAnimationFrame(drawHover);
+        };
+        stage.addEventListener('pointermove', queueHover, {passive:true});
+        stage.addEventListener('pointerenter', queueHover, {passive:true});
         stage.addEventListener('mouseleave', hideHover);
-        stage.addEventListener('touchstart', (evt)=> showHover(evt.touches[0]), { passive:true });
-        stage.addEventListener('touchmove', (evt)=> showHover(evt.touches[0]), { passive:true });
-        stage.addEventListener('touchend', hideHover);
+        stage.addEventListener('pointerleave', hideHover);
+        stage.addEventListener('pointercancel', hideHover);
     }
 
     const renderGraph = ()=>{
         const ranged = pointsForRange();
         const data = ranged.points;
-        const first = data.length ? pctValue(data[0].up) : upPct;
         const last = data.length ? pctValue(data[data.length-1].up) : upPct;
-        const dlt = last - first;
-        if (main) main.textContent = `Up ${last.toFixed(0)}% chance`;
+        const openingPoint = data.length > 1 && data[0].t <= ranged.startMs + 2 * 60 * 1000 ? data[0] : null;
+        const dlt = openingPoint ? last - pctValue(openingPoint.up) : null;
+        if (main) main.textContent = originalLayout ? `Up ${last.toFixed(0)}% chance` : `${last.toFixed(0)}% chance`;
         if (deltaEl){
-            deltaEl.textContent = `${dlt >= 0 ? '+' : ''}${dlt.toFixed(1)}%`;
-            deltaEl.classList.toggle('pos', dlt >= 0);
-            deltaEl.classList.toggle('neg', dlt < 0);
+            deltaEl.textContent = dlt === null ? '' : experimentalChart ? `${dlt < 0 ? '↘' : '↗'} ${dlt >= 0 ? '+' : ''}${dlt.toFixed(1)}%` : originalLayout ? `${dlt >= 0 ? '+' : ''}${dlt.toFixed(1)}%` : `${dlt >= 0 ? '+' : ''}${dlt.toFixed(1)} pp since open`;
+            if(dlt!==null) deltaEl.setAttribute('aria-label',`${Math.abs(dlt).toFixed(1)} percentage point ${dlt<0?'decrease':'increase'} since market open`);
+            deltaEl.classList.toggle('hidden', dlt === null);
+            deltaEl.classList.toggle('pos', dlt !== null && dlt >= 0);
+            deltaEl.classList.toggle('neg', dlt !== null && dlt < 0);
         }
         if (graphWrap) {
             graphWrap.innerHTML = chartMarkup(data, ranged);
@@ -1172,29 +1319,58 @@ function stopMarketLiveUpdates(){
     }
 }
 
+document.addEventListener('visibilitychange', ()=>{
+    if (document.visibilityState !== 'visible' || !document.getElementById('page-user')?.classList.contains('active')) return;
+    updateLegacyPolymarketEmbed({showLoading:false,setupLive:true,allowFastPath:true}).catch(()=>{});
+});
+
 async function fetchLocalMarketSeries(active, slug){
     const activeDate = String(active?.date || '');
-    const [dayResp, gammaEvent, btcChangeResp] = await Promise.all([
-        fetch(`/api/prices/day?date=${encodeURIComponent(activeDate)}`, { headers: authHeaders() }),
-        fetchPolymarketEventBySlug(slug).catch(() => null),
-        fetch('/api/market/btc-change', { headers: authHeaders() }).catch(() => null),
-    ]);
-    if (!dayResp.ok) return null;
-    const day = await dayResp.json().catch(()=>({}));
-    const merged = {
-        points: (Array.isArray(day?.points) ? day.points : []),
+    const optionalFetch=(url,timeoutMs)=>{
+        const controller=new AbortController();
+        const timeout=setTimeout(()=>controller.abort(),timeoutMs);
+        return fetch(url,{headers:authHeaders(),signal:controller.signal,cache:'no-store'}).catch(()=>null).finally(()=>clearTimeout(timeout));
     };
-    let current = {};
-    const curResp = await fetch('/api/prices/current', { headers: authHeaders() });
-    if (curResp.ok) current = await curResp.json().catch(()=>({}));
+    const dayPromise=optionalFetch(`/api/prices/day?date=${encodeURIComponent(activeDate)}`,12000);
+    const gammaPromise=fetchPolymarketEventBySlug(slug).catch(()=>null);
+    const btcPromise=optionalFetch('/api/market/btc-change',4500);
+    const curResp=await optionalFetch('/api/prices/current',4500);
+    const current=curResp?.ok?await curResp.json().catch(()=>({})):{};
+    const quickCur=preferBestCurrent(current,null);
+    if(currentLooksUsable(quickCur)){
+        const quoteActive=applyGammaEventToActive(active,null,slug);
+        const host=document.getElementById('polymarket-embed-host');
+        if(host && host.dataset.marketLoading !== '1'){renderLocalGraphCard(host,slug,quoteActive,marketSeriesCache?.merged || {points:[]},quickCur,marketSeriesCache?.btcChange,true);clearMarketLoadingState(host);}
+    }
+    const [dayResp,gammaEvent,btcChangeResp]=await Promise.all([dayPromise,gammaPromise,btcPromise]);
+    const day=dayResp?.ok?await dayResp.json().catch(()=>({})):{};
+    const merged={
+        points:Array.isArray(day?.points)?day.points:[],
+        history_source:day?.history_source||'local',
+        open_utc:day?.open_utc||active?.open_utc||null,
+    };
     const gammaCur = currentFromGammaEvent(gammaEvent, slug);
     const bestCur = preferBestCurrent(current, gammaCur);
-    if (!currentLooksUsable(bestCur)) {
-        throw new Error('Missing current market price from both local and Gamma sources');
+    const hasLivePrice = currentLooksUsable(bestCur);
+    let displayPrice = bestCur;
+    if (!hasLivePrice){
+        const points = merged.points;
+        const last = [...points].reverse().find((point)=>toFiniteNumber(point?.up) !== null || toFiniteNumber(point?.down) !== null);
+        if (!last) throw new Error('No current quote or recorded market prices are available');
+        let up = toFiniteNumber(last.up);
+        let down = toFiniteNumber(last.down);
+        if (up !== null && up > 1) up /= 100;
+        if (down !== null && down > 1) down /= 100;
+        if (up === null && down !== null) up = 1 - down;
+        if (down === null && up !== null) down = 1 - up;
+        displayPrice = {up:{mid:up}, down:{mid:down}};
     }
     const activeWithGamma = applyGammaEventToActive(active, gammaEvent, slug);
+    activeWithGamma.open_utc = day?.open_utc || activeWithGamma.open_utc;
+    activeWithGamma.close_utc = day?.close_utc || activeWithGamma.close_utc;
+    activeWithGamma.market = {...(activeWithGamma.market || {}), historySource: day?.history_source || 'local'};
     const btcChange = btcChangeResp?.ok ? await btcChangeResp.json().catch(()=>null) : null;
-    return { merged, cur: bestCur, active: activeWithGamma, btcChange };
+    return { merged, cur: displayPrice, hasLivePrice, active: activeWithGamma, btcChange };
 }
 
 function formatMarketDate(value){
@@ -1202,36 +1378,8 @@ function formatMarketDate(value){
     return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, {month:'short', day:'numeric', year:'numeric'});
 }
 
-async function renderPolymarketFallback(host, slug){
-    const scriptSrc = 'https://embed.polymarket.com';
-    let script = document.querySelector(`script[src="${scriptSrc}"]`);
-    if (!script) {
-        script = document.createElement('script');
-        script.type = 'module';
-        script.src = scriptSrc;
-        document.head.appendChild(script);
-    }
-    if (!customElements.get('polymarket-market-embed')) {
-        // Do not wait forever if the script/CORS/network blocks.
-        await Promise.race([
-            customElements.whenDefined('polymarket-market-embed'),
-            new Promise((_, reject)=> setTimeout(()=> reject(new Error('Polymarket embed definition timeout')), 3000)),
-        ]);
-    }
-    const embed = document.createElement('polymarket-market-embed');
-    embed.setAttribute('market', slug);
-    embed.setAttribute('theme', 'dark');
-    embed.setAttribute('width', '392');
-    embed.setAttribute('height', '180');
-    embed.style.width = '100%';
-    embed.style.height = '180px';
-    embed.style.maxWidth = '392px';
-    embed.style.minHeight = '180px';
-    embed.style.display = 'block';
-    embed.setAttribute('role', 'img');
-    embed.setAttribute('aria-label', 'Bitcoin prediction market chart from Polymarket');
-    host.innerHTML = '';
-    host.appendChild(embed);
+function renderPolymarketFallback(host, active){
+    renderOfficialPolymarketEmbed(host, active);
 }
 
         // Custom prediction-market card first; plain Polymarket embed is last-resort fallback.
@@ -1248,15 +1396,13 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
         if (!host) return;
         host.style.width = '100%';
         host.style.maxWidth = '100%';
-        host.style.height = '400px';
-        host.style.minHeight = '400px';
-        host.style.display = 'flex';
-        host.style.alignItems = 'center';
-        host.style.justifyContent = 'center';
+        host.style.height = 'auto';
+        host.style.minHeight = '0';
+        host.style.display = 'block';
         host.style.position = 'relative';
-        host.style.overflow = 'hidden';
+        host.style.overflow = 'visible';
         host.style.margin = '0 auto';
-        host.style.backgroundColor = 'var(--panel)';
+        host.style.backgroundColor = 'transparent';
         host.style.borderRadius = '8px';
 
         if (showLoading){
@@ -1267,12 +1413,15 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
 
         const seriesStale = !marketSeriesLastRefreshMs || (Date.now() - marketSeriesLastRefreshMs >= MARKET_SERIES_REFRESH_MS);
         if (!showLoading && !setupLive && allowFastPath && !seriesStale && marketSeriesCache?.active && marketSeriesCache?.slug && marketSeriesCache?.merged){
+            const activeCheck=await fetch('/api/active-market',{headers:authHeaders()}).catch(()=>null);
+            const activeNow=activeCheck?.ok?await activeCheck.json().catch(()=>null):null;
+            if (activeNow?.date===marketSeriesCache.active?.date && activeNow?.market?.slug===marketSeriesCache.slug){
             const curResp = await fetch('/api/prices/current', { headers: authHeaders() });
             if (curResp.ok){
                 const cur = await curResp.json().catch(()=>({}));
                 if (currentLooksUsable(cur)) {
                     const liveSeries = withLatestCurrentPoint(marketSeriesCache.merged, cur);
-                    const btcChangeResp = await fetch('/api/market/btc-change', { headers: authHeaders() }).catch(() => null);
+                    const btcChangeResp = await fetch('/api/market/btc-change', { headers: authHeaders(), cache:'no-store' }).catch(() => null);
                     if (btcChangeResp?.ok) {
                         marketSeriesCache.btcChange = await btcChangeResp.json().catch(() => marketSeriesCache.btcChange);
                     }
@@ -1280,22 +1429,21 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
                     return;
                 }
             }
+            }
         }
 
         const activeResp = await fetch('/api/active-market', { headers: authHeaders() });
         if (!activeResp.ok){
-            stopMarketLiveUpdates();
             await ensureMarketLoaderVisible(host, showLoading);
-            host.innerHTML = '<div class="market-error">Market unavailable</div>';
+            setMarketError(host, 'Market data is temporarily unavailable.');
             clearMarketLoadingState(host);
             return;
         }
         const active = await activeResp.json();
         const slug = active?.market?.slug;
         if (!slug){
-            stopMarketLiveUpdates();
             await ensureMarketLoaderVisible(host, showLoading);
-            host.innerHTML = '<div class="market-error">No market data</div>';
+            setMarketError(host, 'Today’s market could not be identified.');
             clearMarketLoadingState(host);
             return;
         }
@@ -1310,8 +1458,8 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
                     await ensureMarketLoaderVisible(host, showLoading);
                     marketSeriesCache = { active: local.active || active, slug, merged: local.merged, btcChange: local.btcChange };
                     marketSeriesLastRefreshMs = Date.now();
-                    const liveSeries = withLatestCurrentPoint(local.merged, local.cur);
-                    renderLocalGraphCard(host, slug, local.active || active, liveSeries, local.cur, local.btcChange);
+                    const liveSeries = local.hasLivePrice ? withLatestCurrentPoint(local.merged, local.cur) : local.merged;
+                    renderLocalGraphCard(host, slug, local.active || active, liveSeries, local.cur, local.btcChange, local.hasLivePrice);
                     clearMarketLoadingState(host);
                     if (setupLive){
                         stopMarketLiveUpdates();
@@ -1327,29 +1475,50 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
         }
 
         if (!renderedYahoo){
-            stopMarketLiveUpdates();
             await ensureMarketLoaderVisible(host, showLoading);
             try {
-                await renderPolymarketFallback(host, slug);
+                await renderPolymarketFallback(host, active);
             } catch (fallbackErr) {
                 const reason = localRenderError?.message || fallbackErr?.message || 'Unknown error';
-                host.innerHTML = `<div class="market-error">Market load failed: ${reason}</div>`;
+                setMarketError(host, reason, slug);
             } finally {
                 clearMarketLoadingState(host);
             }
         }
     } catch (error) {
         console.error('Failed to load market card:', error);
-        stopMarketLiveUpdates();
         const host = document.getElementById('polymarket-embed-host');
         if (host){
             await ensureMarketLoaderVisible(host, showLoading);
-            host.innerHTML = '<div class="market-error">Failed to load market</div>';
+            setMarketError(host, 'Market data is temporarily unavailable.');
             clearMarketLoadingState(host);
         }
     } finally {
         marketEmbedInFlight = false;
+        if (setupLive && !marketLiveTimer && document.getElementById('page-user')?.classList.contains('active')){
+            marketLiveTimer = setInterval(()=>updateLegacyPolymarketEmbed({showLoading:false,setupLive:false}).catch(()=>{}), Math.max(1000,MARKET_LIVE_REFRESH_MS));
+        }
     }
+}
+
+function setMarketError(host, message, slug=''){
+    if (!host) return;
+    const panel = document.createElement('div');
+    panel.className = 'market-error';
+    const copy = document.createElement('p');
+    copy.textContent = message;
+    const actions = document.createElement('div');
+    actions.className = 'market-error-actions';
+    const retry = document.createElement('button');
+    retry.type = 'button'; retry.className = 'btn outline market-retry'; retry.textContent = 'Retry';
+    actions.append(retry);
+    if (slug){
+        const link = document.createElement('a');
+        link.className = 'btn'; link.href = `https://polymarket.com/event/${encodeURIComponent(slug)}`;
+        link.target = '_blank'; link.rel = 'noopener'; link.textContent = 'Open market'; actions.append(link);
+    }
+    panel.append(copy,actions);
+    host.replaceChildren(panel);
 }
 
 function renderOfficialPolymarketEmbed(host, active){
@@ -1361,16 +1530,17 @@ function renderOfficialPolymarketEmbed(host, active){
         'BTC Up or Down Daily'
     ).trim();
     const marketUrl = `https://polymarket.com/event/${encodeURIComponent(slug)}`;
+    const sourceLink = document.querySelector('.market-source');
+    if (sourceLink){ sourceLink.href = marketUrl; sourceLink.textContent = 'View on Polymarket ↗'; }
     const embedUrl = new URL('https://embed.polymarket.com/market');
     embedUrl.searchParams.set('market', slug);
-    embedUrl.searchParams.set('theme', 'dark');
+    embedUrl.searchParams.set('theme', document.documentElement.dataset.mode === 'light' ? 'light' : 'dark');
+    embedUrl.searchParams.set('liveactivity', 'true');
     embedUrl.searchParams.set('volume', 'false');
     embedUrl.searchParams.set('buttons', 'false');
     embedUrl.searchParams.set('border', 'false');
-    // The 2px dark mask on each side belongs to the outer figure, so the
-    // iframe's requested viewport is four pixels narrower than its host.
-    const embedWidth = Math.round(Math.min(1000, Math.max(320, (host.clientWidth || 904) - 4)));
-    const embedHeight = embedWidth >= 760 ? 440 : (embedWidth >= 520 ? 420 : 400);
+    const embedWidth = Math.round(Math.min(1000, Math.max(280, host.clientWidth || 600)));
+    const embedHeight = 300;
     embedUrl.searchParams.set('width', String(embedWidth));
     embedUrl.searchParams.set('height', String(embedHeight));
 
@@ -1391,25 +1561,19 @@ function renderOfficialPolymarketEmbed(host, active){
     iframe.setAttribute('allowtransparency', 'true');
     iframe.setAttribute('loading', 'eager');
     iframe.setAttribute('scrolling', 'no');
+    iframe.style.display = 'block';
+    iframe.style.width = '100%';
+    iframe.style.maxWidth = '100%';
+    iframe.style.height = `${embedHeight}px`;
+    iframe.style.border = '0';
 
-    const makeEmbedLink = (className, label) => {
-        const anchor = document.createElement('a');
-        anchor.href = marketUrl;
-        anchor.target = '_blank';
-        anchor.rel = 'noopener';
-        anchor.className = `polymarket-embed-link ${className}`;
-        anchor.setAttribute('aria-label', label);
-        return anchor;
-    };
-    const brandLink = makeEmbedLink('polymarket-embed-brand-link', 'Open Polymarket');
-    const titleLink = makeEmbedLink('polymarket-embed-title-link', `Open ${title} on Polymarket`);
-    const link = makeEmbedLink('polymarket-embed-view-link', 'View market on Polymarket');
+
 
     const caption = document.createElement('figcaption');
     caption.className = 'sr-only';
     caption.textContent = `${title}. View full market and trade on Polymarket.`;
 
-    figure.append(iframe, brandLink, titleLink, link, caption);
+    figure.append(iframe, caption);
     host.replaceChildren(figure);
 
     let structured = document.getElementById('polymarket-market-structured-data');
@@ -1452,7 +1616,7 @@ async function loadUserData(opts = {}){
         // Admin status data starts immediately for the remembered account, which
         // prevents a previous account's numbers from flashing during navigation.
         const rememberedAccount = isAdmin ? getRememberedViewingAccount() : null;
-        const rememberedStatsAccount = rememberedAccount === '*' ? currentUsername : rememberedAccount;
+        const rememberedStatsAccount = rememberedAccount;
         const statsPromise = isAdmin && rememberedStatsAccount
             ? loadUserStats(rememberedStatsAccount, {preserve:true, force:true})
             : (isAdmin ? Promise.resolve() : loadUserStats(null, {preserve}));
@@ -1500,8 +1664,14 @@ async function loadUserData(opts = {}){
 
             // The API already returns the configured admin order. Keep that
             // order intact and hide non-trading audit data from this selector.
+            const homepageHiddenAccounts = new Set(['mlresearchdevelopment', 'founderslaunch']);
             const uniqueAccounts = [...new Set(js.accounts||[])]
-                .filter(a => a && !['chart_cache', 'performance_audit'].includes(a.toLowerCase()));
+                .filter(a => {
+                    if (!a) return false;
+                    const normalized = String(a).toLowerCase().replace(/[^a-z0-9]/g, '');
+                    return !['chartcache', 'performanceaudit'].includes(normalized)
+                        && !homepageHiddenAccounts.has(normalized);
+                });
 
         uniqueAccounts.forEach(a=>{
             const opt=document.createElement('option');
@@ -1518,12 +1688,18 @@ async function loadUserData(opts = {}){
             sel.value = preferred.value;
             rememberViewingAccount(sel.value);
             syncUserAccountMenuFromSelect();
-            await loadTrades(sel.value);
-            if (sel.value !== rememberedAccount) {
-                const statsAccount = sel.value === '*' ? currentUsername : sel.value;
-                await loadUserStats(statsAccount, {preserve:false, force:true});
-                await loadDailyPnl(sel.value);
-            }
+            const selectedAccountNeedsLoad = sel.value !== rememberedAccount;
+            const selectedStatsPromise = selectedAccountNeedsLoad
+                ? loadUserStats(sel.value, {preserve:false, force:true})
+                : statsPromise;
+            const selectedDailyPromise = selectedAccountNeedsLoad
+                ? loadDailyPnl(sel.value)
+                : dailyPromise;
+            await Promise.allSettled([
+                loadTrades(sel.value),
+                selectedStatsPromise,
+                selectedDailyPromise,
+            ]);
         } else {
             syncUserAccountMenuFromSelect();
         }
@@ -1531,8 +1707,7 @@ async function loadUserData(opts = {}){
             rememberViewingAccount(sel.value);
             syncUserAccountMenuFromSelect();
             loadTrades(sel.value);
-            const statsAccount = sel.value === '*' ? currentUsername : sel.value;
-            loadUserStats(statsAccount, {preserve:false, force:true});
+            loadUserStats(sel.value, {preserve:false, force:true});
             loadDailyPnl(sel.value);
         };
     }
@@ -1577,16 +1752,47 @@ async function loadUserStats(accountName = null, opts = {}) {
 
     try {
         console.log('[loadUserStats] Fetching account summary...');
-        const summaryUrl = accountName ? `/api/user/summary?account=${encodeURIComponent(accountName)}` : '/api/user/summary';
-        const summaryPromise = fetch(summaryUrl, { headers: authHeaders() });
         let summary = {};
 
         // The summary is account-scoped for admins and includes the selected
         // account's pause state. Ignore responses superseded by a newer choice.
         try {
-            const summaryResponse = await summaryPromise;
-            if (!summaryResponse.ok) throw new Error(`Summary API failed: ${summaryResponse.status}`);
-            summary = await summaryResponse.json();
+            if (requestedAccount === '*') {
+                const [accountsResponse, tradingResponse] = await Promise.all([
+                    fetch('/api/accounts', {headers:authHeaders()}),
+                    fetch('/api/trading/accounts', {headers:authHeaders()}),
+                ]);
+                if (!accountsResponse.ok || !tradingResponse.ok) throw new Error('Could not load all account summaries');
+                const [accountsData, tradingData] = await Promise.all([accountsResponse.json(), tradingResponse.json()]);
+                const excludedSummaryAccounts = new Set(['chart_cache','performance_audit','test','founders_launch','ml_research_development']);
+                const names = [...new Set((accountsData.accounts || []).filter((name)=>name && !excludedSummaryAccounts.has(String(name).toLowerCase())))];
+                const enabledNames = new Set((tradingData.accounts || []).filter((acct)=>acct && acct.enabled === true).map((acct)=>String(acct.name || '')));
+                const summaries = await Promise.all(names.map(async (name)=>{
+                    const response = await fetch(`/api/user/summary?account=${encodeURIComponent(name)}`, {headers:authHeaders()});
+                    if (!response.ok) throw new Error(`Could not load summary for ${name}`);
+                    return {name, data:await response.json()};
+                }));
+                if (requestId !== userStatsRequestId) return;
+                const sum = (read)=>summaries.reduce((total,row)=>{
+                    const value=Number(read(row.data));
+                    return total+(Number.isFinite(value)?value:0);
+                },0);
+                summary = {
+                    total_profit:sum((item)=>item.total_profit),
+                    current_stake:summaries.reduce((total,row)=>{
+                        if (!enabledNames.has(row.name)) return total;
+                        const value=Number(row.data.current_stake);
+                        return total+(Number.isFinite(value)?value:0);
+                    },0),
+                    current_position_cost:sum((item)=>item.current_position_cost),
+                    total_balance:sum((item)=>item.total_balance ?? item.safe_balance ?? item.holdings_value),
+                };
+            } else {
+                const summaryUrl = requestedAccount ? `/api/user/summary?account=${encodeURIComponent(requestedAccount)}` : '/api/user/summary';
+                const summaryResponse = await fetch(summaryUrl, { headers: authHeaders() });
+                if (!summaryResponse.ok) throw new Error(`Summary API failed: ${summaryResponse.status}`);
+                summary = await summaryResponse.json();
+            }
             if (requestId !== userStatsRequestId) return;
             console.log('[loadUserStats] Summary loaded:', summary);
             // Update total profit
@@ -1709,19 +1915,40 @@ function fmtShortTime(ts){
     }catch{ return String(ts||''); }
 }
 async function loadTrades(name){
+    const requestId = ++tradesRequestId;
     let js;
-    if (name === '*' && isAdmin){
-        const rAll = await fetch('/api/trades/all', {headers: authHeaders()});
-        js = await rAll.json();
-    } else {
-        const r = await fetch(`/api/account/${encodeURIComponent(name)}/trades`, {headers: authHeaders()});
-        js = await r.json();
+    try {
+        const response = name === '*' && isAdmin
+            ? await fetch('/api/trades/all', {headers: authHeaders()})
+            : await fetch(`/api/account/${encodeURIComponent(name)}/trades`, {headers: authHeaders()});
+        if (!response.ok) throw new Error('Could not load activity');
+        js = await response.json();
+    } catch (error) {
+        if (requestId !== tradesRequestId) return;
+        const count = document.getElementById('trade-count');
+        if (count) count.textContent = 'Activity unavailable';
+        const wrap = document.getElementById('trades-wrap');
+        if (wrap) wrap.classList.add('hidden');
+        const empty = document.getElementById('user-empty');
+        if (empty) {
+            empty.classList.remove('hidden');
+            empty.querySelector('.empty-title').textContent = 'Activity unavailable';
+            empty.querySelector('.empty-desc').textContent = 'Your activity could not be loaded. Please try again.';
+        }
+        return;
     }
+    if (requestId !== tradesRequestId) return;
+    const count = document.getElementById('trade-count');
     const body = $('#trades-body');
     body.innerHTML = '';
     const wrap = document.getElementById('trades-wrap');
     const empty = document.getElementById('user-empty');
     const arr = Array.isArray(js.trades) ? js.trades : [];
+    if (count) count.textContent = `${arr.length} confirmed ${arr.length === 1 ? 'trade' : 'trades'}`;
+    const emptyTitle = empty?.querySelector('.empty-title');
+    const emptyDesc = empty?.querySelector('.empty-desc');
+    if (emptyTitle) emptyTitle.textContent = 'No trades to show yet';
+    if (emptyDesc) emptyDesc.textContent = 'When the bot makes trades, they will appear here. Check back soon.';
     arr.sort((a,b)=>{
         const ta = new Date(a.ts||0).getTime();
         const tb = new Date(b.ts||0).getTime();
@@ -1881,6 +2108,34 @@ function currentAbbrForIana(tz){
     if (tz.includes('New_York'))    return isDstNow(tz)? 'EDT':'EST';
     return 'PST';
 }
+function bindListboxKeyboard(button, menu, closeMenu){
+    if (!button || !menu || button.dataset.keyboardBound === '1') return;
+    button.dataset.keyboardBound = '1';
+    const options = ()=>Array.from(menu.querySelectorAll('[role="option"]:not(:disabled)'));
+    const focusSelected = ()=>{
+        const items = options();
+        (items.find(item=>item.getAttribute('aria-selected') === 'true') || items[0])?.focus();
+    };
+    button.addEventListener('keydown', (event)=>{
+        if (!['ArrowDown','ArrowUp','Enter',' '].includes(event.key)) return;
+        event.preventDefault();
+        if (menu.classList.contains('hidden')) button.click();
+        focusSelected();
+    });
+    menu.addEventListener('keydown', (event)=>{
+        const items = options();
+        const index = items.indexOf(document.activeElement);
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp'){
+            event.preventDefault();
+            const direction = event.key === 'ArrowDown' ? 1 : -1;
+            items[(index + direction + items.length) % items.length]?.focus();
+        } else if (event.key === 'Home') { event.preventDefault(); items[0]?.focus(); }
+        else if (event.key === 'End') { event.preventDefault(); items.at(-1)?.focus(); }
+        else if (event.key === 'Escape') { event.preventDefault(); closeMenu(); button.focus(); }
+        else if (event.key === 'Tab') closeMenu();
+    });
+}
+
 function populateTimezones(){
     const sel = $('#pf-timezone'); if (!sel) return;
     const menu = $('#pf-timezone-menu');
@@ -1910,7 +2165,7 @@ function setTimezoneUIValue(value){
     if (sel) sel.value = val;
     const label = $('#pf-timezone-btn-label');
     if (label) label.textContent = val;
-    $$('.tz-option').forEach((el)=>{
+    $$('#pf-timezone-menu .tz-option').forEach((el)=>{
         el.classList.toggle('active', el.dataset.value === val);
         el.setAttribute('aria-selected', el.dataset.value === val ? 'true' : 'false');
     });
@@ -1931,6 +2186,7 @@ function initTimezoneMenu(){
     const menu = $('#pf-timezone-menu');
     if (!btn || !menu || btn.dataset.bound === '1') return;
     btn.dataset.bound = '1';
+    bindListboxKeyboard(btn, menu, closeTimezoneMenu);
     btn.addEventListener('click', (e)=>{
         e.preventDefault();
         const open = menu.classList.contains('hidden');
@@ -1981,18 +2237,14 @@ function viewingAccountStorageKey(){
 }
 
 function getRememberedViewingAccount(){
-    if (viewingAccountSelection) return viewingAccountSelection;
-    try {
-        const saved = sessionStorage.getItem(viewingAccountStorageKey());
-        if (saved) viewingAccountSelection = saved;
-    } catch (_) {}
+    try { sessionStorage.removeItem(viewingAccountStorageKey()); } catch (_) {}
     return viewingAccountSelection;
 }
 
 function rememberViewingAccount(value){
     const next = String(value || '*');
     viewingAccountSelection = next;
-    try { sessionStorage.setItem(viewingAccountStorageKey(), next); } catch (_) {}
+    try { sessionStorage.removeItem(viewingAccountStorageKey()); } catch (_) {}
 }
 
 function setUserAccountUIValue(value){
@@ -2051,6 +2303,7 @@ function initUserAccountMenu(){
     const menu = document.getElementById('user-account-menu');
     if (!btn || !menu || btn.dataset.bound === '1') return;
     btn.dataset.bound = '1';
+    bindListboxKeyboard(btn, menu, closeUserAccountMenu);
     btn.addEventListener('click', (e)=>{
         e.preventDefault();
         const open = menu.classList.contains('hidden');
@@ -2080,6 +2333,11 @@ function fmtMetaDate(value){
     const d = new Date(value);
     if (Number.isNaN(d.getTime())) return String(value);
     return d.toLocaleString();
+}
+
+function walletAddressPreview(value){
+    const address=String(value || '').trim();
+    return /^0x[a-f\d]{40}$/i.test(address) ? `0x…${address.slice(-4)}` : (address ? 'Address unavailable' : 'Not connected');
 }
 
 function safeTxServiceHostsForChain(chainIdDec){
@@ -2216,7 +2474,12 @@ async function loadDailyPnl(accountName = null){
     const list = document.getElementById('daily-pnl-list');
     if (!list) return;
     const requestId = ++dailyPnlRequestId;
-    list.innerHTML = '<div class="daily-pnl-empty loading-text">Loading finalized days...</div>';
+    const hasExistingContent = !!list.firstElementChild;
+    list.setAttribute('aria-busy','true');
+    if (!hasExistingContent) {
+        const skeletonRows = Array.from({length:4},()=>'<div class="daily-pnl-skeleton-row" aria-hidden="true"><div class="daily-pnl-skeleton-copy"><span class="daily-pnl-shimmer daily-pnl-shimmer-date"></span><span class="daily-pnl-shimmer daily-pnl-shimmer-detail"></span></div><div class="daily-pnl-skeleton-numbers"><span class="daily-pnl-shimmer daily-pnl-shimmer-result"></span><span class="daily-pnl-shimmer daily-pnl-shimmer-return"></span></div></div>').join('');
+        list.innerHTML = `<div class="daily-pnl-loading" role="status" aria-label="Loading daily P&amp;L">${skeletonRows}<span class="sr-only">Loading finalized daily results</span></div>`;
+    }
     try{
         const params = new URLSearchParams();
         if (isAdmin && accountName) params.set('account', accountName);
@@ -2225,9 +2488,10 @@ async function loadDailyPnl(accountName = null){
         if (!response.ok) throw new Error('Could not load daily P&L');
         const payload = await response.json().catch(()=>({}));
         if (requestId !== dailyPnlRequestId) return;
+        list.setAttribute('aria-busy','false');
         const days = Array.isArray(payload?.days) ? payload.days : [];
         if (!days.length){
-            list.innerHTML = '<div class="daily-pnl-empty">No completed days with confirmed trades yet.</div>';
+            list.innerHTML = '<div class="daily-pnl-empty-state" role="status"><div class="empty-icon" aria-hidden="true">&#128196;</div><div class="empty-title">No trades yet</div><div class="empty-desc">Finalized daily results will appear here after confirmed trades.</div></div>';
             return;
         }
         list.replaceChildren(...days.map((day)=>{
@@ -2265,6 +2529,7 @@ async function loadDailyPnl(accountName = null){
         }));
     }catch(error){
         if (requestId !== dailyPnlRequestId) return;
+        list.setAttribute('aria-busy','false');
         list.innerHTML = '<div class="daily-pnl-empty">Daily P&amp;L is unavailable right now.</div>';
     }
 }
@@ -2281,11 +2546,15 @@ function enhanceSelect(select){
     button.className = 'app-select-btn';
     button.setAttribute('aria-haspopup', 'listbox');
     button.setAttribute('aria-expanded', 'false');
+    const label = select.labels?.[0]?.textContent?.trim() || select.getAttribute('aria-label');
+    if (label) button.setAttribute('aria-label', label);
     const valueLabel = document.createElement('span');
     valueLabel.className = 'app-select-value';
-    const caret = document.createElement('span');
-    caret.className = 'tz-caret';
+    const caret = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    caret.setAttribute('viewBox','0 0 12 8');
+    caret.classList.add('dropdown-chevron');
     caret.setAttribute('aria-hidden', 'true');
+    caret.innerHTML='<path d="m1 1 5 5 5-5" />';
     button.append(valueLabel, caret);
     const menu = document.createElement('div');
     menu.className = 'app-select-menu hidden';
@@ -2294,10 +2563,12 @@ function enhanceSelect(select){
     select.parentNode.insertBefore(shell, select);
     shell.appendChild(select);
 
-    const close = ()=>{
+    const close = (restoreFocus=false)=>{
         menu.classList.add('hidden');
+        menu.classList.remove('opens-up');
         button.classList.remove('open');
         button.setAttribute('aria-expanded', 'false');
+        if (restoreFocus) button.focus();
     };
     const sync = ()=>{
         const selected = select.options[select.selectedIndex] || select.options[0];
@@ -2323,30 +2594,60 @@ function enhanceSelect(select){
                 select.value = option.value;
                 select.dispatchEvent(new Event('change', {bubbles:true}));
                 sync();
-                close();
+                close(true);
             });
             menu.appendChild(item);
         });
         sync();
     };
-    button.addEventListener('click', (event)=>{
-        event.preventDefault();
-        event.stopPropagation();
-        const opening = menu.classList.contains('hidden');
+    const open = ()=>{
         document.querySelectorAll('.app-select-menu:not(.hidden)').forEach((other)=>other.classList.add('hidden'));
         document.querySelectorAll('.app-select-btn.open').forEach((other)=>{
             other.classList.remove('open');
             other.setAttribute('aria-expanded', 'false');
         });
-        if (opening){
-            menu.classList.remove('hidden');
-            button.classList.add('open');
-            button.setAttribute('aria-expanded', 'true');
+        menu.classList.remove('hidden');
+        const roomBelow = window.innerHeight - button.getBoundingClientRect().bottom;
+        menu.classList.toggle('opens-up', roomBelow < Math.min(menu.scrollHeight, 320) + 18);
+        button.classList.add('open');
+        button.setAttribute('aria-expanded', 'true');
+    };
+    button.addEventListener('click', (event)=>{
+        event.preventDefault();
+        event.stopPropagation();
+        menu.classList.contains('hidden') ? open() : close();
+    });
+    button.addEventListener('keydown', (event)=>{
+        if (['ArrowDown','ArrowUp','Enter',' '].includes(event.key)){
+            event.preventDefault();
+            if (menu.classList.contains('hidden')) open();
+            const options = Array.from(menu.querySelectorAll('.app-select-option:not(:disabled)'));
+            (options[select.selectedIndex] || options[0])?.focus();
         }
     });
-    document.addEventListener('click', (event)=>{
-        if (!shell.contains(event.target)) close();
+    menu.addEventListener('keydown', (event)=>{
+        const options = Array.from(menu.querySelectorAll('.app-select-option:not(:disabled)'));
+        const index = options.indexOf(document.activeElement);
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp'){
+            event.preventDefault();
+            const delta = event.key === 'ArrowDown' ? 1 : -1;
+            options[(index + delta + options.length) % options.length]?.focus();
+        } else if (event.key === 'Home') { event.preventDefault(); options[0]?.focus(); }
+        else if (event.key === 'End') { event.preventDefault(); options.at(-1)?.focus(); }
+        else if (event.key === 'Escape') { event.preventDefault(); close(true); }
+        else if (event.key === 'Tab') close();
     });
+    if (!document.documentElement.dataset.appSelectGlobalHandlers){
+        document.documentElement.dataset.appSelectGlobalHandlers = '1';
+        document.addEventListener('click', (event)=>{
+            if (event.target.closest('.app-select')) return;
+            document.querySelectorAll('.app-select-menu:not(.hidden)').forEach((menu)=>menu.classList.add('hidden'));
+            document.querySelectorAll('.app-select-btn.open').forEach((btn)=>{
+                btn.classList.remove('open');
+                btn.setAttribute('aria-expanded', 'false');
+            });
+        });
+    }
     select.addEventListener('change', sync);
     select._syncEnhancedSelect = sync;
     rebuild();
@@ -2383,8 +2684,10 @@ function updateProfileTradingToggleUi(){
     const input = $('#pf-tr-enabled');
     const label = $('#pf-tr-enabled-label');
     if (!input || !label) return;
-    label.textContent = input.checked ? 'Enabled' : 'Paused';
-    label.classList.toggle('is-paused', !input.checked);
+    const awaitingApproval = !myTradingAccount?.admin_enabled && !isAdmin;
+    label.textContent = awaitingApproval ? 'Awaiting admin approval' : input.checked ? 'Enabled' : 'Paused';
+    label.classList.toggle('is-paused', !input.checked && !awaitingApproval);
+    label.classList.toggle('is-pending', awaitingApproval);
 }
 
 function setReadonlyAddressField(id, value){
@@ -2392,8 +2695,10 @@ function setReadonlyAddressField(id, value){
     if (!el) return;
     const v = String(value || '').trim();
     el.dataset.value = v;
-    el.textContent = v || 'Not set';
-    el.title = v || '';
+    const preview = /^0x[a-f\d]{40}$/i.test(v) ? `0x...${v.slice(-4)}` : (v || 'Not set');
+    el.textContent = preview;
+    el.title = '';
+    el.setAttribute('aria-label', v ? `Wallet address ${preview}` : 'Wallet not connected');
 }
 
 async function persistProfileFunderIfPresent(extraBody = {}){
@@ -2464,8 +2769,9 @@ async function loadMyTradingAccount(){
     const pfEnabled = $('#pf-tr-enabled');
     if (pfEnabled){
         pfEnabled.checked = userEnabled;
-        pfEnabled.disabled = false;
-        pfEnabled.title = '';
+        pfEnabled.disabled = !adminEnabled && !isAdmin;
+        pfEnabled.setAttribute('aria-describedby', 'pf-tr-enabled-label');
+        pfEnabled.title = pfEnabled.disabled ? 'Waiting for an administrator to approve this account' : '';
         updateProfileTradingToggleUi();
     }
     // Keep local copy so save validation can use server-side privilege rules.
@@ -2495,7 +2801,12 @@ async function loadAdminTradingAccounts(){
         return;
     }
 
-    const r = await fetch('/api/trading/accounts', {headers: authHeaders()});
+    const [r, controlResponse] = await Promise.all([
+        fetch('/api/trading/accounts', {headers: authHeaders()}),
+        fetch('/api/control', {headers: authHeaders()}).catch(()=>null),
+    ]);
+    if (controlResponse?.ok) tradingScheduledState = await controlResponse.json().catch(()=>null);
+    else tradingScheduledState = null;
     if (!r.ok){
         card.classList.remove('hidden');
         $('#trading-accounts-list').innerHTML = '<p class="inline-hint">Failed to load trading accounts.</p>';
@@ -2518,71 +2829,73 @@ function renderTradingAccounts(){
         return;
     }
 
-    tradingAccounts.forEach((acct)=>{
+    tradingAccounts.forEach((acct, index)=>{
         const privileged = !!(acct.is_admin_or_founders || String(acct.name || '').toLowerCase() === 'founders');
-        const keyControlsHtml = privileged
-            ? `<div class="trading-key-grid trading-key-grid-single">
-                    <button class="btn outline ta-clear-trading" type="button">Revoke Trading Key</button>
-               </div>`
-            : `<div class="trading-key-grid">
-                    <button class="btn outline ta-clear-trading" type="button">Revoke Trading Key</button>
-                    <button class="btn outline ta-clear-fee" type="button">Revoke Fee Key</button>
-               </div>`;
+        const safeHtml = (value)=>String(value ?? '').replace(/[&<>"']/g, (char)=>({
+            '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+        })[char]);
+        const safeName = safeHtml(acct.name || 'Account');
+        const safeFunder = safeHtml(acct.funder || '');
+        const tradingExpiry = acct.trading_session_expires_at ? ` · Expires ${safeHtml(fmtMetaDate(acct.trading_session_expires_at))}` : '';
+        const feeExpiry = acct.fee_session_expires_at ? ` · Expires ${safeHtml(fmtMetaDate(acct.fee_session_expires_at))}` : '';
         const keyStatusHtml = privileged
-            ? `<div class="profile-key-status-row profile-key-status-row-single" style="margin-top:8px;">
-                    <span class="key-indicator${!acct.has_trading_session_key ? '' : acct.trading_key_expired ? ' expired' : ' ok'}">${!acct.has_trading_session_key ? 'Trading key not set' : acct.trading_key_expired ? 'Trading key expired' : 'Trading key set'}</span>
-               </div>`
-            : `<div class="profile-key-status-row" style="margin-top:8px;">
-                    <span class="key-indicator${!acct.has_trading_session_key ? '' : acct.trading_key_expired ? ' expired' : ' ok'}">${!acct.has_trading_session_key ? 'Trading key not set' : acct.trading_key_expired ? 'Trading key expired' : 'Trading key set'}</span>
-                    <span class="key-indicator${!acct.has_fee_session_key ? '' : acct.fee_key_expired ? ' expired' : ' ok'}">${!acct.has_fee_session_key ? 'Fee key not set' : acct.fee_key_expired ? 'Fee key expired' : 'Fee key set'}</span>
+            ? `<div class="ta-key-rows"><div class="ta-key-row"><span class="key-indicator${!acct.has_trading_session_key ? '' : acct.trading_key_expired ? ' expired' : ' ok'}">${!acct.has_trading_session_key ? 'Trading key not set' : acct.trading_key_expired ? 'Trading key expired' : 'Trading key set'}${tradingExpiry}</span><button class="btn outline ta-clear-trading" type="button">Revoke</button></div></div>`
+            : `<div class="ta-key-rows">
+                    <div class="ta-key-row"><span class="key-indicator${!acct.has_trading_session_key ? '' : acct.trading_key_expired ? ' expired' : ' ok'}">${!acct.has_trading_session_key ? 'Trading key not set' : acct.trading_key_expired ? 'Trading key expired' : 'Trading key set'}${tradingExpiry}</span><button class="btn outline ta-clear-trading" type="button">Revoke</button></div>
+                    <div class="ta-key-row"><span class="key-indicator${!acct.has_fee_session_key ? '' : acct.fee_key_expired ? ' expired' : ' ok'}">${!acct.has_fee_session_key ? 'Fee key not set' : acct.fee_key_expired ? 'Fee key expired' : 'Fee key set'}${feeExpiry}</span><button class="btn outline ta-clear-fee" type="button">Revoke</button></div>
                </div>`;
-        const keyMetaHtml = privileged
-            ? `<div class="trading-account-meta trading-account-meta-single">
-                    <span>Trading Expires: ${fmtMetaDate(acct.trading_session_expires_at)}</span>
-               </div>`
-            : `<div class="trading-account-meta">
-                    <span>Trading Expires: ${fmtMetaDate(acct.trading_session_expires_at)}</span>
-                    <span>Fee Expires: ${fmtMetaDate(acct.fee_session_expires_at)}</span>
-               </div>`;
-        const el = document.createElement('div');
+        const el = document.createElement('article');
         el.className = 'trading-account-item';
         el.dataset.name = acct.name;
         el.dataset.privileged = privileged ? '1' : '0';
         const sigType = Number.isInteger(Number(acct.signature_type)) ? Number(acct.signature_type) : 2;
         const hasUserRecord = !!acct.has_user_record;
         const userEnabled = !!acct.user_enabled;
-        const adminEnabled = !!acct.admin_enabled;
+        const isScheduledPause = !!tradingScheduledState?.pause_after_current_cycle
+            && Object.prototype.hasOwnProperty.call(tradingScheduledState?.paused_account_admin_states || {}, acct.name);
+        const adminEnabled = isScheduledPause
+            ? !!tradingScheduledState.paused_account_admin_states[acct.name]
+            : !!acct.admin_enabled;
         const effectiveEnabled = !!acct.enabled;
+        const statusLabel = isScheduledPause && adminEnabled ? 'Scheduled pause' : !adminEnabled ? 'Needs admin approval' : effectiveEnabled ? 'Ready' : 'Paused by user';
+        const statusClass = isScheduledPause && adminEnabled ? 'is-paused' : !adminEnabled ? 'is-pending' : effectiveEnabled ? 'is-live' : 'is-paused';
         el.innerHTML = `
             <div class="trading-account-head">
                 <div class="ta-account-identity">
-                    <span class="ta-avatar" aria-hidden="true">${String(acct.name || '?').trim().charAt(0).toUpperCase()}</span>
-                    <div><strong>${acct.name || ''}</strong><span class="ta-account-subtitle">Execution account</span></div>
+                    <span class="ta-avatar" aria-hidden="true">${safeHtml(String(acct.name || '?').trim().charAt(0).toUpperCase())}</span>
+                <div><strong>${safeName}</strong><span class="ta-account-subtitle">${userEnabled ? 'Trading enabled' : 'Trading paused'} · ${safeFunder ? 'Wallet connected' : 'Wallet not connected'}</span></div>
                 </div>
                 <div class="ta-head-actions">
-                    <span class="ta-state-chip ${effectiveEnabled ? 'is-live' : 'is-paused'}">${effectiveEnabled ? 'Ready' : 'Paused'}</span>
+                    <span class="ta-state-chip ${statusClass}">${statusLabel}</span>
                     <button class="ta-drag-handle" type="button" aria-label="Drag to reorder"><span aria-hidden="true">⠿</span> Reorder</button>
                 </div>
             </div>
+            <button class="ta-account-details-toggle" type="button" aria-expanded="false" aria-controls="ta-account-details-${index}">
+                <span>Account details</span><svg class="dropdown-chevron ta-account-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5"/></svg>
+            </button>
+            <div class="ta-account-details" id="ta-account-details-${index}" hidden>
             <div class="ta-account-body">
                 <section class="ta-access-panel">
                     <div class="ta-section-heading"><span>Trading access</span><small>User: ${userEnabled ? 'enabled' : 'paused'}</small></div>
                     <div class="ta-enabled-switch-row">
                         <label class="switch ta-switch admin-switch">
-                            <input type="checkbox" class="ta-admin-enabled" ${acct.admin_enabled ? 'checked' : ''} />
+                            <input type="checkbox" class="ta-admin-enabled" ${adminEnabled ? 'checked' : ''} ${isScheduledPause ? 'disabled title="Approval is locked while the scheduled global pause is active"' : ''} />
                             <span class="slider"></span>
                         </label>
-                        <div><strong>Admin permission</strong><small>${adminEnabled ? 'Orders are permitted' : 'Orders are blocked'}</small></div>
+                        <div><strong>Admin permission</strong><small>${adminEnabled ? 'Approved for trading' : 'Needs admin approval'}</small></div>
                     </div>
+                    <label class="ta-admin-role">
+                        <input type="checkbox" class="ta-is-admin" ${acct.is_admin ? 'checked' : ''} ${hasUserRecord ? '' : 'disabled'} />
+                        <span class="ta-role-check" aria-hidden="true"></span>
+                        <span class="ta-role-copy"><strong>Admin account</strong><small>${hasUserRecord ? 'Management access' : 'No linked user record'}</small></span>
+                    </label>
                 </section>
                 <section class="ta-wallet-panel">
                     <div class="ta-section-heading"><span>Funder</span><small>Connected execution wallet</small></div>
                     <div class="ta-wallet-row">
-                        <div class="ta-funder ta-funder-readonly" data-value="${acct.funder || ''}" title="${acct.funder || ''}">${acct.funder || 'Not set'}</div>
+                        <div class="ta-funder ta-funder-readonly" aria-label="Wallet ${walletAddressPreview(acct.funder || '')}">${walletAddressPreview(acct.funder || '')}</div>
                         <button class="btn outline ta-connect-wallet" type="button">Connect Wallet</button>
                     </div>
-                </section>
-                <section class="ta-policy-panel">
                     <label class="ta-signature-field"><span class="ta-field-label">Signature Type</span>
                         <select class="input ta-signature-type">
                             <option value="0" ${sigType === 0 ? 'selected' : ''}>EOA Wallet (0)</option>
@@ -2590,20 +2903,13 @@ function renderTradingAccounts(){
                             <option value="2" ${sigType === 2 ? 'selected' : ''}>Browser Safe (2)</option>
                         </select>
                     </label>
-                    <label class="ta-admin-role">
-                        <input type="checkbox" class="ta-is-admin" ${acct.is_admin ? 'checked' : ''} ${hasUserRecord ? '' : 'disabled'} />
-                        <span class="ta-role-check" aria-hidden="true"></span>
-                        <span class="ta-role-copy"><strong>Admin Account</strong><small>${hasUserRecord ? 'Management access' : 'No linked user record'}</small></span>
-                    </label>
                 </section>
             </div>
-            <div class="ta-key-panel">
-                <div class="ta-key-summary">${keyStatusHtml}${keyMetaHtml}</div>
-                ${keyControlsHtml}
-            </div>
+            <div class="ta-key-panel"><div class="ta-key-summary">${keyStatusHtml}</div></div>
             <div class="ta-account-actions">
                 <button class="btn emergency ta-delete-account" type="button">Delete Account</button>
                 <button class="btn primary ta-save short" type="button">Save Account</button>
+            </div>
             </div>
         `;
 
@@ -2708,10 +3014,10 @@ function wireTradingAccountActions(el, acct){
         try{
             const wallet = await connectWalletAddress();
             const field = el.querySelector('.ta-funder-readonly');
+            acct.funder = wallet.funder || '';
             if (field){
-                field.dataset.value = wallet.funder || '';
-                field.textContent = wallet.funder || 'Not set';
-                field.title = wallet.funder || '';
+                field.textContent = walletAddressPreview(acct.funder);
+                field.setAttribute('aria-label', `Wallet ${walletAddressPreview(acct.funder)}`);
             }
             // Clear session keys — they belong to the previous wallet
             await Promise.allSettled([
@@ -2728,12 +3034,12 @@ function wireTradingAccountActions(el, acct){
     el.querySelector('.ta-save')?.addEventListener('click', async ()=>{
         const sigRaw = el.querySelector('.ta-signature-type')?.value;
         const sigVal = Number(sigRaw);
-        const funderVal = (el.querySelector('.ta-funder-readonly')?.dataset?.value || '').trim();
+        const funderVal = String(acct.funder || '').trim();
         const adminRoleEl = el.querySelector('.ta-is-admin');
-        const body = {
-            enabled: !!el.querySelector('.ta-admin-enabled')?.checked,
-            signature_type: Number.isInteger(sigVal) ? sigVal : 2,
-        };
+        const body = { signature_type: Number.isInteger(sigVal) ? sigVal : 2 };
+        if (!tradingScheduledState?.pause_after_current_cycle) {
+            body.enabled = !!el.querySelector('.ta-admin-enabled')?.checked;
+        }
         if (adminRoleEl && !adminRoleEl.disabled){
             body.is_admin = !!adminRoleEl.checked;
         }
@@ -2983,7 +3289,20 @@ $('#pf-tr-auth-mode')?.addEventListener('change', ()=>{
     updateProfileAuthModeUi(myTradingAccount);
 });
 
-$('#pf-tr-enabled')?.addEventListener('change', updateProfileTradingToggleUi);
+$('#pf-tr-enabled')?.addEventListener('change', async ()=>{
+    updateProfileTradingToggleUi();
+    if (!$('#pf-tr-enabled')?.checked) return;
+    if (!myTradingAccount?.admin_enabled && isAdmin){
+        const response = await updateMyTradingAccountRequest({enabled:true});
+        if (!response.ok){
+            const data = await response.json().catch(()=>({}));
+            showToast(data.detail || 'Could not approve trading for this account', 'error', 3200);
+            await loadMyTradingAccount();
+            return;
+        }
+        await loadMyTradingAccount();
+    }
+});
 
 $('#pf-tr-connect-wallet')?.addEventListener('click', async ()=>{
     try{
@@ -3231,38 +3550,48 @@ if (dlgAdminDelete){
 }
 
 // Load real statistics for about page
+let aboutStatsRefreshTimer = null;
 async function loadStats() {
+    const fields=[['st-days','days_running'],['st-profit','total_profit'],['st-users','users']];
     try {
         const response = await fetch('/api/stats');
-        if (response.ok) {
-            const stats = await response.json();
-            // Only update if we get valid data
-            if (stats.days_running !== undefined) {
-                $('#st-days').textContent = stats.days_running;
+        if (!response.ok) throw new Error(`Stats request failed (${response.status})`);
+        const stats = await response.json();
+        if (aboutStatsRefreshTimer) clearTimeout(aboutStatsRefreshTimer);
+        const nextRefresh = Date.parse(stats.next_refresh_at || '');
+        if (Number.isFinite(nextRefresh)) {
+            aboutStatsRefreshTimer = setTimeout(()=>loadStats(), Math.max(1000, nextRefresh - Date.now() + 1000));
+        }
+        for (const [id,key] of fields){
+            const el=document.getElementById(id);
+            if (!el) continue;
+            if (stats[key] !== undefined && stats[key] !== null){
+                el.textContent=String(stats[key]);
+            }else if (el.classList.contains('loading-text')){
+                el.textContent='Unavailable';
             }
-            if (stats.total_profit !== undefined) {
-                // Public P&L is confirmed cash flow plus the marked value of complete shares.
-                $('#st-profit').textContent = stats.total_profit;
-            }
-            if (stats.users !== undefined) {
-                $('#st-users').textContent = stats.users;
-            }
+            el.classList.remove('loading-text');
+            el.removeAttribute('aria-label');
         }
     } catch (error) {
         console.error('Failed to load stats:', error);
-        // Keep existing HTML values on error
+        for (const [id] of fields){
+            const el=document.getElementById(id);
+            if (el?.classList.contains('loading-text')){
+                el.textContent='Unavailable';
+                el.classList.remove('loading-text');
+                el.removeAttribute('aria-label');
+            }
+        }
     }
 }
 
-// Auto-refresh stats every 30 seconds
+// About stats refresh at noon Pacific; signed-in account stats stay live.
 function startStatsAutoRefresh() {
-    setInterval(() => {
-        loadStats(); // Simple background update
-    }, 30000);
     setInterval(() => {
         if (!isAuthed()) return;
         const selected = document.getElementById('user-account')?.value;
-        const accountName = isAdmin && selected ? (selected === '*' ? currentUsername : selected) : null;
+        const accountName = isAdmin && selected ? selected : null;
         loadUserStats(accountName, {preserve:true, force:true});
     }, 30000);
 }

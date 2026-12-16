@@ -4,23 +4,31 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Volarithm</title>
-    <link rel="stylesheet" href="/static/style.css?v=20260726-live-market-r44" />
-    <link rel="stylesheet" href="/static/refinement.css?v=20260726-live-market-r44" />
-    <!-- Polymarket embed will be loaded on demand in script; removed modulepreload to avoid preload/CORS quirks -->
+    <script>
+        (()=>{const key='volarithm.appearance.v1';let p={layout:'experimental',mode:'system',palette:'harbor'};try{const s=JSON.parse(localStorage.getItem(key)||'null')||{};if(['original','experimental'].includes(s.layout))p.layout=s.layout;if(['system','light','dark'].includes(s.mode))p.mode=s.mode;if(['harbor','slate','sand'].includes(s.palette))p.palette=s.palette;if('motion'in s){delete s.motion;localStorage.setItem(key,JSON.stringify(s))}}catch{}const m=p.mode==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):p.mode;const r=document.documentElement;r.dataset.layout=p.layout;r.dataset.mode=m;r.dataset.modePreference=p.mode;r.dataset.palette=p.palette;r.dataset.corners='square'})();
+    </script>
+    <link id="experimental-style" rel="stylesheet" href="/static/style.css?v=20261216-profile-layout-r22" />
+    <link id="original-style" rel="stylesheet" media="not all" href="/static/style-original.css?v=223fd77-recovered-r4" />
+    <link id="original-refinement-style" rel="stylesheet" media="not all" href="/static/refinement-original.css?v=223fd77-recovered-r5" />
+    <link rel="stylesheet" href="/static/corner-style.css?v=20261216-square-fixed-9" />
+    <!-- The live market chart is rendered from current data; Polymarket iframe is the fallback. -->
     <style>
         /* Prevent initial flash of the wrong page before JS routing runs */
         body:not([data-js-ready]) .page { display: none; }
         body:not([data-js-ready]) .page.active { display: none; }
+        body:not([data-js-ready]) .app-header,
+        body:not([data-js-ready]) .site-footer,
+        body:not([data-js-ready]) .container { visibility: hidden; }
     </style>
-    <!-- Removed Chart.js; only using Polymarket's official embed component -->
+    <!-- Market rendering uses the live API and the official embed fallback. -->
 </head>
 <body>
     <header class="app-header">
         <div class="header-inner">
-            <div class="brand">
+            <a class="brand" href="/about" aria-label="Volarithm About">
                 <span class="logo">&#10687;</span>
                 <span class="title">Volarithm</span>
-            </div>
+            </a>
             <nav class="nav">
                 <a href="/" id="nav-home">About</a>
                 <a href="/home" id="nav-user" class="hidden">Home</a>
@@ -35,9 +43,506 @@
                 </div>
             </div>
             <div class="header-actions">
+                <button class="btn appearance-btn" id="appearance-button" type="button" aria-label="Appearance" title="Appearance" aria-haspopup="dialog" aria-controls="appearance-dialog"><svg class="appearance-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.25a8.75 8.75 0 1 0 0 17.5h1.1a2.15 2.15 0 0 0 1.43-3.74 1.32 1.32 0 0 1 .87-2.3h1.35A4.25 4.25 0 0 0 21 10.46 8.75 8.75 0 0 0 12 3.25Z"/><circle cx="7.75" cy="10" r=".8"/><circle cx="11" cy="7.4" r=".8"/><circle cx="15" cy="7.8" r=".8"/><path d="m14.2 13.4 5.1-5.1 1.8 1.8-5.1 5.1-2.3.6.5-2.4Z"/><path d="m18.4 9.2 1.8 1.8"/></svg></button>
                 <div id="user-menu" class="user-menu hidden">
-                    <button id="user-menu-btn" class="btn user-btn">
+                    <button id="user-menu-btn" class="btn user-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu-drop">
                         <span id="user-menu-name">user</span>
+                        <svg class="dropdown-chevron user-menu-caret" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
+                    </button>
+                    <div id="user-menu-drop" class="user-drop hidden" role="menu" aria-label="Account menu">
+                        <button id="menu-profile" class="drop-item" role="menuitem">Profile</button>
+                        <button id="menu-logout" class="drop-item" role="menuitem">Logout</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+    <!-- About -->
+    <section id="page-home" class="page active about-page" aria-labelledby="about-title">
+        <div class="about-hero">
+            <div class="about-copy">
+                <h1 id="about-title">Daily Bitcoin strategy</h1>
+                <p id="about-intro">Volarithm trades Up and Down shares in Polymarket’s daily Bitcoin market.</p>
+                <div class="hero-actions">
+                    <button class="btn primary" id="cta-signup" type="button">Create account</button>
+                    <button class="btn" id="cta-login" type="button">Sign in</button>
+                </div>
+            </div>
+            <svg class="about-artwork" viewBox="0 0 280 144" aria-hidden="true">
+                <circle cx="140" cy="39" r="27" fill="var(--accent)" opacity=".14"/>
+                <circle cx="140" cy="39" r="20" fill="none" stroke="var(--accent)" stroke-width="1.5" opacity=".7"/>
+                <text x="140" y="48" text-anchor="middle" font-size="30" font-weight="700" fill="var(--accent)">₿</text>
+                <g fill="var(--accent)"><rect x="30" y="111" width="14" height="20" rx="7" opacity=".34"/><rect x="58" y="98" width="14" height="33" rx="7" opacity=".44"/><rect x="86" y="105" width="14" height="26" rx="7" opacity=".55"/><rect x="114" y="83" width="14" height="48" rx="7" opacity=".66"/><rect x="142" y="92" width="14" height="39" rx="7" opacity=".75"/><rect x="170" y="70" width="14" height="61" rx="7" opacity=".84"/><rect x="198" y="79" width="14" height="52" rx="7" opacity=".72"/><rect x="226" y="61" width="14" height="70" rx="7" opacity=".58"/></g>
+            </svg>
+            <div class="public-stats" aria-label="Public figures">
+                <div class="stat"><span class="stat-label">Days running</span><span class="v mono loading-text" id="st-days" aria-label="Loading"></span></div>
+                <div class="stat"><span class="stat-label">Total profit</span><span class="v mono loading-text" id="st-profit" aria-label="Loading"></span></div>
+                <div class="stat"><span class="stat-label">Users</span><span class="v mono loading-text" id="st-users" aria-label="Loading"></span></div>
+            </div>
+        </div>
+        <div class="info-row"><h2 id="about-how-title">How it works</h2><p id="about-how-copy">The bot watches Bitcoin prices during the day and records confirmed trades in your account history. You can review positions, activity, and finalized daily results from the trading workspace.</p></div>
+        <div class="info-row"><h2 id="about-strategy-title">Trading strategy</h2><p id="about-strategy-copy">The strategy looks for broad intraday trends in Bitcoin and trades the daily Up or Down market. Decisions adapt to price movement and volatility. Historic simulations are useful for research, though they do not forecast future returns.</p></div>
+        <div class="info-row"><h2 id="about-risk-title">Risk management</h2><p id="about-risk-copy">Positions use only a portion of the trading balance. Market losses are possible, including loss of the amount invested. An account holder can pause trading from Profile while keeping the account visible.</p></div>
+    </section>
+
+    <!-- Home workspace -->
+    <section id="page-user" class="page home-view" aria-labelledby="home-title">
+        <div class="home-heading">
+            <div class="page-shell-heading">
+                <h2 id="home-title">My trades</h2>
+            </div>
+            <div class="home-account-toolbar hidden" id="account-toolbar">
+                <label for="user-account" id="user-account-label">Viewing account</label>
+                <div class="tz-select" id="user-account-ui">
+                    <button type="button" id="user-account-btn" class="tz-select-btn" aria-haspopup="listbox" aria-expanded="false">
+                        <span id="user-account-btn-label">All accounts</span><svg class="dropdown-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
+                    </button>
+                    <div id="user-account-menu" class="tz-select-menu hidden" role="listbox" aria-label="Account options"></div>
+                </div>
+                <select id="user-account" class="sr-only-select" aria-labelledby="user-account-label"></select>
+            </div>
+        </div>
+        <section class="card figures-panel" aria-label="Account figures">
+            <div class="stats">
+                <div class="stat"><span class="k">Total profit</span><span class="v loading-text" id="user-total-profit">Loading...</span></div>
+                <div class="stat"><span class="k">Current stake</span><span class="v loading-text" id="user-current-stake">Loading...</span></div>
+                <div class="stat"><span class="k">Currently invested</span><span class="v loading-text" id="user-market-exposure">Loading...</span></div>
+                <div class="stat"><span class="k">Wallet balance</span><span class="v loading-text" id="user-safe-balance">Loading...</span></div>
+            </div>
+        </section>
+        <div class="home-grid">
+            <section class="card market-panel" aria-labelledby="market-title">
+                <div class="section-heading-row panel-head market-heading-row">
+                    <h3 id="market-title">Today's market</h3>
+                    <a class="market-source" href="https://polymarket.com" target="_blank" rel="noopener">View on Polymarket ↗</a>
+                </div>
+                <div class="market-embed-shell">
+                    <div class="polymarket-chart-frame" id="polymarket-embed-host" role="region" aria-label="Bitcoin market price chart"></div>
+                </div>
+            </section>
+            <section class="card daily-pnl-card pnl-panel" aria-labelledby="daily-pnl-title" aria-live="polite">
+                <div class="daily-pnl-heading panel-head">
+                    <div><h3 id="daily-pnl-title">Daily P&amp;L</h3><p>Finalized days only</p></div>
+                </div>
+                <div class="daily-pnl-list" id="daily-pnl-list" role="list" aria-label="Finalized daily profit and loss"></div>
+            </section>
+            <section class="card trade-history-card activity-panel" aria-labelledby="activity-title">
+                <div class="trade-history-heading panel-head">
+                    <h3 id="activity-title">Activity</h3><span id="trade-count" class="trade-count" aria-live="polite">Loading activity</span>
+                </div>
+                <div id="user-empty" class="empty-state activity-empty" aria-live="polite">
+                    <div class="empty-icon" aria-hidden="true">&#128196;</div>
+                    <div class="empty-title">No trades to show yet</div>
+                    <div class="empty-desc">When the bot makes trades, they will appear here. Check back soon.</div>
+                </div>
+                <div class="table-wrap activity-scroll" id="trades-wrap" tabindex="0" aria-label="Scrollable confirmed trade activity">
+                    <table>
+                        <thead><tr><th>Time</th><th>Event</th><th>Size</th><th>Price</th><th>USD</th></tr></thead>
+                        <tbody id="trades-body"></tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </section>
+
+        <!-- Profile page -->
+        <section id="page-profile" class="page">
+            <div class="page-shell-heading profile-page-heading">
+                <span class="section-kicker">Identity &amp; access</span>
+                <h2>Profile</h2>
+                <p>Manage your account, wallet connection, and trading permissions.</p>
+            </div>
+            <div class="profile-layout profile-workspace">
+                <div class="card profile-card" id="account-card">
+                    <form id="pf-settings-form" autocomplete="off" novalidate>
+            <div class="settings-card-heading profile-card-head"><div><h3 class="acct-heading">Account</h3><p>Personal details and display preferences</p></div></div>
+            <div class="account-panel profile-account-grid">
+                    <label id="pf-username-label">Username</label>
+                    <div class="acct-inline-edit" id="pf-username-row">
+                        <div class="username-wrap">
+                            <div id="pf-username-view" class="readonly-value username-value"></div>
+                            <button id="pf-edit-username" class="icon-btn username-pencil" type="button" title="Edit username" aria-label="Edit username">&#9998;</button>
+                        </div>
+                    </div>
+                    <label for="pf-timezone" id="pf-timezone-label">Timezone</label>
+                    <div class="tz-select" id="pf-timezone-ui">
+                        <button type="button" id="pf-timezone-btn" class="tz-select-btn" aria-haspopup="listbox" aria-expanded="false">
+                            <span id="pf-timezone-btn-label">PST</span>
+                            <svg class="dropdown-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
+                        </button>
+                        <div id="pf-timezone-menu" class="tz-select-menu hidden" role="listbox" aria-label="Timezone options"></div>
+                    </div>
+                    <select id="pf-timezone" class="sr-only-select" aria-labelledby="pf-timezone-label"></select>
+                    <div class="profile-account-actions">
+                        <button id="pf-open-pass" class="btn outline" type="button">Change Password</button>
+                        <button id="pf-save-settings" class="btn primary" type="submit">Save Settings</button>
+                    </div>
+                    </div>
+                    </form>
+                </div>
+
+                <div class="card profile-card" id="profile-trading-card">
+                    <div class="settings-card-heading profile-card-head"><div><h3>Trading account</h3><p>Authorization, signer keys, and connected wallets</p></div></div>
+                    <div class="profile-trading-panel">
+                        <div class="profile-enabled-row">
+                            <div class="profile-enable-copy"><span>Enable My Trading</span><small>Allow the bot to place orders for this account</small></div>
+                            <div class="ta-enabled-wrap">
+                                <label class="switch ta-switch profile-switch">
+                                    <input type="checkbox" id="pf-tr-enabled" />
+                                    <span class="slider"></span>
+                                </label>
+                                <span id="pf-tr-enabled-label" class="profile-toggle-label">Enabled</span>
+                            </div>
+                        </div>
+                        <div class="profile-settings-grid">
+                            <section class="profile-access-section">
+                                    <div class="profile-subheading"><span>Authorization</span><small>How orders are signed</small></div>
+                                <div class="profile-auth-stack">
+                                    <label for="pf-tr-auth-mode">Signing method
+                                        <select id="pf-tr-auth-mode" class="input">
+                                            <option value="session_key">Session Keys</option>
+                                            <option value="private_key">Wallet Private Key</option>
+                                        </select>
+                                    </label>
+                                    <label id="pf-tr-private-key-wrap" for="pf-tr-private-key">Wallet Private Key
+                                        <input id="pf-tr-private-key" class="input" type="password" autocomplete="off" placeholder="Not set" />
+                                    </label>
+                                    <div class="profile-private-key-actions">
+                                        <span id="pf-tr-private-key-indicator" class="key-indicator">No private key configured</span>
+                                        <button class="btn outline" id="pf-tr-clear-private-key" type="button">Clear Private Key</button>
+                                    </div>
+                                </div>
+                            </section>
+                            <section class="profile-wallet-section">
+                                <div class="profile-subheading"><span>Wallet connection</span><small>Funding and Safe addresses</small></div>
+                                <div class="profile-wallet-actions">
+                                    <button class="btn outline" id="pf-tr-connect-wallet" type="button">Connect Wallet</button>
+                                    <button class="btn outline" id="pf-tr-clear-funder" type="button">Clear</button>
+                                </div>
+                                <div class="profile-address-stack">
+                                    <label class="profile-funder-wrap">Funder Wallet Address
+                                        <div id="pf-tr-funder" class="readonly-value" data-value="">Not set</div>
+                                    </label>
+                                    <label class="profile-safe-wrap">Safe Wallet Address
+                                        <div id="pf-tr-safe" class="readonly-value" data-value="">Not set</div>
+                                    </label>
+                                </div>
+                            </section>
+                        </div>
+                        <section class="profile-session-section">
+                            <div class="profile-subheading"><span>Session keys</span><small>Optional delegated signing credentials</small></div>
+                            <div class="profile-key-grid profile-key-grid-equal">
+                                <button class="btn outline" id="pf-tr-generate-trading" type="button">Set Trading Session Key</button>
+                                <button class="btn outline" id="pf-tr-generate-fee" type="button">Set Fee Session Key</button>
+                                <button class="btn outline" id="pf-tr-clear-trading" type="button">Revoke Trading Key</button>
+                                <button class="btn outline" id="pf-tr-clear-fee" type="button">Revoke Fee Key</button>
+                            </div>
+                            <div class="profile-key-status-row">
+                                <span id="pf-tr-trading-indicator" class="key-indicator">Trading key not set</span>
+                                <span id="pf-tr-fee-indicator" class="key-indicator">Fee key not set</span>
+                            </div>
+                            <div id="pf-tr-meta" class="trading-account-meta"></div>
+                        </section>
+                    </div>
+                    <div class="row profile-tr-save-row">
+                        <button class="btn primary" id="pf-tr-save-settings" type="button">Save Trading Settings</button>
+                    </div>
+                </div>
+                <div class="card profile-card danger-card" id="delete-account-card">
+                    <div class="settings-card-heading profile-card-head danger-heading"><span class="settings-card-index">!</span><div><h3>Danger zone</h3><p>Permanent account actions</p></div></div>
+                    <p class="danger-copy">
+                        Once you delete your account, there is no going back. This action cannot be undone.
+                    </p>
+                    <div class="danger-actions">
+                        <button id="pf-delete-account" class="btn emergency">Delete Account</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Admin page -->
+        <section id="page-admin" class="page">
+            <div class="page-shell-heading admin-page-heading">
+                <div class="admin-heading-copy"><span class="section-kicker">Operations console</span><h2>Admin</h2><p>Monitor accounts and manage bot operations.</p></div>
+                <div class="admin-header-actions" id="admin-header-actions">
+                    <span id="bot-status-indicator" class="pill status-pill" aria-live="polite">Checking status</span>
+                    <div class="admin-header-command-slot" id="admin-header-command-slot"></div>
+                </div>
+            </div>
+            <div class="admin-workspace-grid">
+                <div class="admin-primary-column">
+                    <section class="card admin-accounts-card" id="trading-accounts-card">
+                        <div class="admin-card-heading">
+                            <div><h3>Trading accounts</h3><p>Account readiness and status</p></div>
+                            <button class="btn outline" id="admin-add-account" type="button">Add account</button>
+                        </div>
+                        <div id="trading-accounts-list" class="trading-accounts-list"></div>
+                    </section>
+                    <section class="card admin-history-card">
+                        <div class="admin-card-heading"><div><h3>Previous days</h3><p>Daily realized performance</p></div></div>
+                        <div class="admin-panel">
+                            <div class="history-wrap">
+                                <table>
+                                    <thead><tr><th>Date</th><th>Daily P&amp;L</th></tr></thead>
+                                    <tbody id="history-body"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </section>
+                </div>
+                <aside class="admin-sidebar">
+                    <section class="card admin-policy-card">
+                        <div class="admin-card-heading"><div><h3>Priority &amp; stake</h3><p>Session-level strategy overrides</p></div></div>
+                        <div class="admin-panel">
+                            <div class="control-stack">
+                                <div class="control-group">
+                                    <label>Priority</label>
+                                    <div class="seg" id="priority-group" role="group" aria-label="Priority">
+                                        <button type="button" class="seg-btn" data-value="UP">UP</button>
+                                        <button type="button" class="seg-btn" data-value="">Default</button>
+                                        <button type="button" class="seg-btn" data-value="DOWN">DOWN</button>
+                                    </div>
+                                </div>
+                                <div class="control-group">
+                                    <label>Stake</label>
+                                    <div class="seg" id="stake-group" role="group" aria-label="Stake multiplier">
+                                        <button type="button" class="seg-btn" data-value="0.5">0.5×</button>
+                                        <button type="button" class="seg-btn" data-value="1">Default</button>
+                                        <button type="button" class="seg-btn" data-value="2">2×</button>
+                                    </div>
+                                </div>
+                            </div>
+                            <button id="save-control" class="btn primary admin-save-controls" type="button">Save controls</button>
+                        </div>
+                    </section>
+                    <section class="card admin-commands-card">
+                        <div class="admin-card-heading"><div><h3>Bot commands</h3><p>Manual maintenance actions</p></div></div>
+                        <div class="admin-panel admin-command-list" id="admin-command-list">
+                            <button class="btn outline" id="pause-after-cycle-btn" type="button">Pause after today</button>
+                            <button class="btn outline" id="resume-trading-btn" type="button">Resume trading tomorrow</button>
+                            <button id="refresh-stats-btn" class="btn outline" type="button" title="Refresh the public figures on About">Refresh stats</button>
+                            <button id="shutdown-bot-btn" class="btn emergency" type="button">Emergency shutdown</button>
+                        </div>
+                    </section>
+                </aside>
+            </div>
+    </section>
+    </main>
+
+    <!-- Bot Down Page -->
+    <main id="page-bot-down" class="page hidden">
+        <section class="container">
+            <div class="card center" style="text-align: center; max-width: 500px; margin: 2rem auto;">
+                <h2>Bot Currently Down</h2>
+                <p>The trading bot has been temporarily shutdown by an administrator.</p>
+                <p style="color: #999;">Please check back later or contact an administrator for more information.</p>
+                <button onclick="doLogout()" class="btn">Sign Out</button>
+            </div>
+        </section>
+    </main>
+
+    <!-- Dialogs -->
+    <dialog id="dlg-auth">
+    <form class="dialog-card" id="auth-form" autocomplete="on" name="signup">
+            <h3 id="auth-title">Sign Up</h3>
+            <label for="auth-username">Username</label>
+            <input type="text" id="auth-username" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false" aria-label="Username" />
+            <label for="auth-password">Password</label>
+            <div class="field-with-eye">
+                <input type="password" id="auth-password" name="password" required maxlength="20" pattern="(?=.*[A-Za-z])(?=.*\\d).{10,20}" autocomplete="new-password" aria-label="Password" />
+                <button id="auth-password-toggle" type="button" class="icon-btn eye-btn" title="Show password" aria-label="Show password">
+                    <svg class="eye-icon eye-open" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7-10.5-7-10.5-7Z"></path>
+                        <circle cx="12" cy="12" r="3.2"></circle>
+                    </svg>
+                    <svg class="eye-icon eye-closed" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7-10.5-7-10.5-7Z"></path>
+                        <circle cx="12" cy="12" r="3.2"></circle>
+                        <path d="M3 3l18 18"></path>
+                    </svg>
+                </button>
+            </div>
+            <ul id="pw-req" class="pw-req" style="display:none">
+                <li data-rule="len">At least 10 characters</li>
+                <li data-rule="max">At most 20 characters</li>
+                <li data-rule="letters">Contains a letter (A-Z or a-z)</li>
+                <li data-rule="digits">Contains a number (0-9)</li>
+            </ul>
+            <div class="row space">
+        <button class="btn" type="button" id="auth-cancel">Cancel</button>
+                <button class="btn primary" id="auth-submit" type="submit">Submit</button>
+            </div>
+            <p class="hint" id="auth-hint"></p>
+        </form>
+    </dialog>
+
+    <!-- Change password dialog -->
+    <dialog id="dlg-pass">
+        <form method="dialog" class="dialog-card" id="pass-form">
+            <h3>Change Password</h3>
+            <label for="dlg-old">Current password</label>
+            <div class="field-with-eye">
+                <input id="dlg-old" type="password" autocomplete="current-password" />
+                <button id="dlg-old-toggle" type="button" class="icon-btn eye-btn" title="Show password" aria-label="Show password">
+                    <svg class="eye-icon eye-open" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7-10.5-7-10.5-7Z"></path>
+                        <circle cx="12" cy="12" r="3.2"></circle>
+                    </svg>
+                    <svg class="eye-icon eye-closed" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7-10.5-7-10.5-7Z"></path>
+                        <circle cx="12" cy="12" r="3.2"></circle>
+                        <path d="M3 3l18 18"></path>
+                    </svg>
+                </button>
+            </div>
+            <label for="dlg-new">New password</label>
+            <div class="field-with-eye">
+                <input id="dlg-new" type="password" maxlength="20" autocomplete="new-password" />
+                <button id="dlg-new-toggle" type="button" class="icon-btn eye-btn" title="Show password" aria-label="Show password">
+                    <svg class="eye-icon eye-open" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7-10.5-7-10.5-7Z"></path>
+                        <circle cx="12" cy="12" r="3.2"></circle>
+                    </svg>
+                    <svg class="eye-icon eye-closed" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M1.5 12s3.8-7 10.5-7 10.5 7 10.5 7-3.8 7-10.5 7-10.5-7-10.5-7Z"></path>
+                        <circle cx="12" cy="12" r="3.2"></circle>
+                        <path d="M3 3l18 18"></path>
+                    </svg>
+                </button>
+            </div>
+            <ul id="dlg-pw-req" class="pw-req" style="display:none">
+                <li data-rule="len">At least 10 characters</li>
+                <li data-rule="max">At most 20 characters</li>
+                <li data-rule="letters">Contains a letter (A-Z or a-z)</li>
+                <li data-rule="digits">Contains a number (0-9)</li>
+            </ul>
+            <div class="row space">
+                <button class="btn" type="button" id="pass-cancel">Cancel</button>
+                <button class="btn primary" id="pass-submit" value="default">Save</button>
+            </div>
+            <p class="hint" id="pass-hint"></p>
+        </form>
+    </dialog>
+
+    <!-- Change username dialog -->
+    <dialog id="dlg-uname">
+        <form method="dialog" class="dialog-card" id="uname-form">
+            <h3>Change Username</h3>
+            <label for="dlg-uname-input">New username</label>
+            <input id="dlg-uname-input" type="text" />
+            <p class="hint" id="uname-hint"></p>
+            <div class="row space">
+                <button class="btn" type="button" id="uname-cancel">Cancel</button>
+                <button class="btn primary" id="uname-submit" value="default">Save</button>
+            </div>
+        </form>
+    </dialog>
+
+    <!-- Emergency stop confirmation dialog -->
+    <dialog id="dlg-emergency">
+        <form method="dialog" class="dialog-card" id="emergency-form">
+            <h3>Emergency Shutdown Warning</h3>
+            <p style="margin: 12px 0; line-height: 1.5;">This will immediately stop all bot trading activity.</p>
+            <p style="margin: 12px 0; line-height: 1.5;">The web interface will remain accessible, but the bot will not trade until manually restarted.</p>
+            <p style="margin: 12px 0; font-weight: 600;">Are you sure you want to proceed?</p>
+            <div class="row space">
+                <button class="btn" type="button" id="emergency-cancel">Cancel</button>
+                <button class="btn emergency" id="emergency-confirm" value="default">Shutdown Bot</button>
+            </div>
+        </form>
+    </dialog>
+
+    <!-- Delete account confirmation dialog -->
+    <dialog id="dlg-delete-account">
+        <form method="dialog" class="dialog-card" id="delete-account-form">
+            <h3>Delete Account Warning</h3>
+            <p style="margin: 12px 0; line-height: 1.5;">This will permanently delete your account.</p>
+            <p style="margin: 12px 0; line-height: 1.5; font-weight: 600; color: var(--accent);">This action cannot be undone.</p>
+            <p class="danger-sub">All your trading data, settings, and account information will be permanently removed.</p>
+            <label for="delete-confirm-username" style="margin: 12px 0; display:block;">Type your username to confirm:</label>
+            <input id="delete-confirm-username" class="confirm-input" type="text" placeholder="Enter your username" />
+            <div class="row space">
+                <button class="btn" type="button" id="delete-cancel">Cancel</button>
+                <button class="btn emergency" id="delete-confirm" value="default" disabled>Delete Account</button>
+            </div>
+            <p class="hint" id="delete-hint"></p>
+        </form>
+    </dialog>
+
+    <dialog id="dlg-admin-delete">
+        <form method="dialog" class="dialog-card" id="admin-delete-form">
+            <h3>Delete Trading Account</h3>
+            <p style="margin: 12px 0; line-height: 1.5;">This will remove the selected trading account from the admin list.</p>
+            <p style="margin: 12px 0; line-height: 1.5; font-weight: 600; color: var(--accent);">This action cannot be undone.</p>
+            <p id="admin-delete-target" class="danger-sub"></p>
+            <div class="row space">
+                <button class="btn" type="button" id="admin-delete-cancel">Cancel</button>
+                <button class="btn emergency" id="admin-delete-confirm" value="default">Delete Account</button>
+            </div>
+            <p class="hint" id="admin-delete-hint"></p>
+        </form>
+    </dialog>
+    <dialog id="dlg-add-trading-account" class="app-dialog">
+        <form id="add-trading-account-form" method="dialog" class="dialog-form">
+            <h3>Add trading account</h3>
+            <p>New accounts start paused until the user opts in and an administrator approves them.</p>
+            <label for="new-trading-account-name">Account name</label>
+            <input id="new-trading-account-name" class="input" name="name" autocomplete="off" required maxlength="64" />
+            <label for="new-trading-account-funder">Funder address</label>
+            <input id="new-trading-account-funder" class="input" name="funder" autocomplete="off" required placeholder="0x…" />
+            <p id="add-trading-account-hint" class="hint" aria-live="polite"></p>
+            <div class="dialog-actions"><button class="btn outline" type="button" id="add-trading-account-cancel" onclick="document.getElementById('dlg-add-trading-account').close()">Cancel</button><button class="btn primary" type="submit">Add account</button></div>
+        </form>
+    </dialog>
+    <dialog class="dialog appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-title">
+        <h2 id="appearance-title">Appearance</h2>
+        <p>Choose a layout, color mode, and palette.</p>
+        <div class="appearance-preview"><span id="appearance-summary">Experimental · Harbor · Dark</span></div>
+        <fieldset class="theme-group"><legend>Layout</legend><div class="radio-row layout-row">
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="original"><span><strong>Original</strong><small>Current production layout</small></span></label>
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="experimental"><span><strong>Experimental</strong><small>Updated Volarithm workspace</small></span></label>
+        </div></fieldset>
+        <fieldset class="theme-group"><legend>Mode</legend><div class="radio-row">
+            <label class="radio-choice"><input type="radio" name="live-mode" value="system">System</label><label class="radio-choice"><input type="radio" name="live-mode" value="light">Light</label><label class="radio-choice"><input type="radio" name="live-mode" value="dark">Dark</label>
+        </div></fieldset>
+        <fieldset class="theme-group"><legend>Palette</legend><div class="radio-row palette-row">
+            <label class="radio-choice palette-choice" data-palette="harbor"><input type="radio" name="live-palette" value="harbor">Harbor<span class="palette-swatches" aria-hidden="true"><i></i><i></i><i></i></span></label>
+            <label class="radio-choice palette-choice" data-palette="slate"><input type="radio" name="live-palette" value="slate">Slate<span class="palette-swatches" aria-hidden="true"><i></i><i></i><i></i></span></label>
+            <label class="radio-choice palette-choice" data-palette="sand"><input type="radio" name="live-palette" value="sand">Sand<span class="palette-swatches" aria-hidden="true"><i></i><i></i><i></i></span></label>
+        </div></fieldset>
+        <div class="dialog-actions"><span class="subtle">Saved in this browser</span><button class="btn primary" type="button" data-close>Done</button></div>
+    </dialog>
+    <!-- Toasts -->
+    <div id="toast-root" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <template id="original-layout-template">
+
+    <header class="app-header">
+        <div class="header-inner">
+            <a class="brand" href="/about" aria-label="Volarithm About">
+                <span class="logo">&#10687;</span>
+                <span class="title">Volarithm</span>
+            </a>
+            <nav class="nav">
+                <a href="/" id="nav-home">About</a>
+                <a href="/home" id="nav-user" class="hidden">Home</a>
+                <a href="/admin" id="nav-admin" class="hidden">Admin</a>
+            </nav>
+            <div class="menu-wrap">
+                <button id="menu-btn" class="menu-btn" aria-label="Menu" title="Menu">&#9776;</button>
+                <div id="nav-hamburger" class="nav-drop hidden">
+                    <button class="drop-item" id="menu-home">Home</button>
+                    <button class="drop-item" id="menu-about">About</button>
+                    <button class="drop-item hidden" id="menu-admin">Admin</button>
+                </div>
+            </div>
+            <div class="header-actions">
+                <button class="btn appearance-btn" id="appearance-button" type="button" aria-label="Appearance" title="Appearance" aria-haspopup="dialog" aria-controls="appearance-dialog"><svg class="appearance-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.25a8.75 8.75 0 1 0 0 17.5h1.1a2.15 2.15 0 0 0 1.43-3.74 1.32 1.32 0 0 1 .87-2.3h1.35A4.25 4.25 0 0 0 21 10.46 8.75 8.75 0 0 0 12 3.25Z"/><circle cx="7.75" cy="10" r=".8"/><circle cx="11" cy="7.4" r=".8"/><circle cx="15" cy="7.8" r=".8"/><path d="m14.2 13.4 5.1-5.1 1.8 1.8-5.1 5.1-2.3.6.5-2.4Z"/><path d="m18.4 9.2 1.8 1.8"/></svg></button>
+                <div id="user-menu" class="user-menu hidden">
+                    <button id="user-menu-btn" class="btn user-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu-drop">
+                        <span id="user-menu-name">user</span><svg class="dropdown-chevron user-menu-caret" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
                     </button>
                     <div id="user-menu-drop" class="user-drop hidden">
                         <button id="menu-profile" class="drop-item">Profile</button>
@@ -153,7 +658,7 @@
             <div class="tz-select" id="user-account-ui">
                 <button type="button" id="user-account-btn" class="tz-select-btn" aria-haspopup="listbox" aria-expanded="false">
                     <span id="user-account-btn-label">All accounts</span>
-                    <span class="tz-caret" aria-hidden="true"></span>
+                    <svg class="dropdown-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
                 </button>
                 <div id="user-account-menu" class="tz-select-menu hidden" role="listbox" aria-label="Account options"></div>
             </div>
@@ -250,7 +755,7 @@
                     <div class="tz-select" id="pf-timezone-ui">
                         <button type="button" id="pf-timezone-btn" class="tz-select-btn" aria-haspopup="listbox" aria-expanded="false">
                             <span id="pf-timezone-btn-label">PST</span>
-                            <span class="tz-caret" aria-hidden="true"></span>
+                            <svg class="dropdown-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
                         </button>
                         <div id="pf-timezone-menu" class="tz-select-menu hidden" role="listbox" aria-label="Timezone options"></div>
                     </div>
@@ -280,7 +785,7 @@
                             <section class="profile-access-section">
                                 <div class="profile-subheading"><span>Authorization</span><small>How orders are signed</small></div>
                                 <div class="profile-auth-stack">
-                                    <label for="pf-tr-auth-mode">Trading Auth
+                                    <label for="pf-tr-auth-mode">Signing method
                                         <select id="pf-tr-auth-mode" class="input">
                                             <option value="session_key">Session Keys</option>
                                             <option value="private_key">Wallet Private Key</option>
@@ -574,15 +1079,44 @@
             <p class="hint" id="admin-delete-hint"></p>
         </form>
     </dialog>
+    <dialog class="dialog appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-title">
+        <h2 id="appearance-title">Appearance</h2>
+        <p>Choose a layout, color mode, and palette.</p>
+        <div class="appearance-preview"><span id="appearance-summary">Experimental · Harbor · Dark</span></div>
+        <fieldset class="theme-group"><legend>Layout</legend><div class="radio-row layout-row">
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="original"><span><strong>Original</strong><small>Current production layout</small></span></label>
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="experimental"><span><strong>Experimental</strong><small>Updated Volarithm workspace</small></span></label>
+        </div></fieldset>
+        <fieldset class="theme-group"><legend>Mode</legend><div class="radio-row">
+            <label class="radio-choice"><input type="radio" name="live-mode" value="system">System</label><label class="radio-choice"><input type="radio" name="live-mode" value="light">Light</label><label class="radio-choice"><input type="radio" name="live-mode" value="dark">Dark</label>
+        </div></fieldset>
+        <fieldset class="theme-group"><legend>Palette</legend><div class="radio-row palette-row">
+            <label class="radio-choice palette-choice" data-palette="harbor"><input type="radio" name="live-palette" value="harbor">Harbor<span class="palette-swatches" aria-hidden="true"><i></i><i></i><i></i></span></label>
+            <label class="radio-choice palette-choice" data-palette="slate"><input type="radio" name="live-palette" value="slate">Slate<span class="palette-swatches" aria-hidden="true"><i></i><i></i><i></i></span></label>
+            <label class="radio-choice palette-choice" data-palette="sand"><input type="radio" name="live-palette" value="sand">Sand<span class="palette-swatches" aria-hidden="true"><i></i><i></i><i></i></span></label>
+        </div></fieldset>
+        <div class="dialog-actions"><span class="subtle">Saved in this browser</span><button class="btn primary" type="button" data-close>Done</button></div>
+    </dialog>
     <!-- Toasts -->
     <div id="toast-root" class="toast-container" aria-live="polite" aria-atomic="true"></div>
-
-    <script src="/static/app.js?v=20260726-live-market-r44"></script>
+</template>
+    <script>
+    (()=>{
+      if(document.documentElement.dataset.layout!=="original") return;
+      const template=document.getElementById("original-layout-template");
+      if(!template) return;
+      document.body.replaceChildren(template.content.cloneNode(true));
+      document.getElementById("experimental-style")?.setAttribute("media","not all");
+      document.getElementById("original-style")?.setAttribute("media","all");
+      document.getElementById("original-refinement-style")?.setAttribute("media","all");
+    })();
+    </script>
+    <script src="/static/app.js?v=20261216-profile-polish-r22"></script>
 
     <!-- Site Footer (at end of body for sticky-bottom layout) -->
     <footer class="site-footer" role="contentinfo">
         <div class="footer-inner">
-            <div class="copyright">Volarithm &copy; 2025 - Jaxon Terrill</div>
+            <div class="copyright">Volarithm &copy; 2026 - Jaxon Terrill</div>
             <a class="gh-link" href="https://github.com/Coolbou0427?tab=repositories" target="_blank" rel="noopener" aria-label="GitHub">
                 <svg viewBox="0 0 16 16" width="22" height="22" aria-hidden="true" fill="currentColor">
                     <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38C13.71 14.53 16 11.54 16 8c0-4.42-3.58-8-8-8z"></path>
