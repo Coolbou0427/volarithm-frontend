@@ -67,6 +67,7 @@ from market_trading import resolve_bitcoin_updown_token_ids_for_date  # type: ig
 from market_trading import clob_price  # reuse lightweight price helper (adjust if different source preferred)
 from market_trading import make_client  # validate session-key auth against CLOB
 from trade_ledger import is_confirmed_trade_record
+from account_auth import _session_master_key as _backend_session_master_key
 
 # Global cache for stats
 STATS_CACHE = {
@@ -148,7 +149,6 @@ class User(BaseModel):
 class UserCreate(BaseModel):
     username: str
     password: str
-    is_admin: Optional[bool] = False
 
 
 class UserLogin(BaseModel):
@@ -1053,6 +1053,8 @@ def _checksum_eth_address(value: str) -> str:
 
 
 def _session_master_key() -> Optional[bytes]:
+    if os.environ.get("VOLARITHM_TRADING_KEY_SECRET_ARN") or os.environ.get("VOLARITHM_TRADING_KEY_SECRET_REGION"):
+        return _backend_session_master_key()
     raw = os.environ.get("TRADING_KEYS_MASTER_KEY") or os.environ.get("SESSION_KEYS_MASTER_KEY")
     if raw:
         txt = raw.strip()
@@ -1380,7 +1382,9 @@ def signup(new_user: UserCreate):
     is_first_user = len(db) == 0
     db[username_norm] = {
         "password": hash_password(new_user.password),
-        "is_admin": True if is_first_user else bool(new_user.is_admin),
+        # Only the initial account can bootstrap administration. Later signups
+        # cannot grant themselves privileges through request fields.
+        "is_admin": is_first_user,
         "paused": False,
         "timezone": "America/Los_Angeles",
         "created": datetime.utcnow().isoformat(),
@@ -1392,12 +1396,9 @@ def signup(new_user: UserCreate):
 @app.post("/login")
 @app.post("/api/login")
 def login(request: Request, response: Response, form: OAuth2PasswordRequestForm = Depends()):
-    print(f"[DEBUG] Login attempt for username: {form.username}")
     db = _load_users()
     row = db.get(form.username)
-    print(f"[DEBUG] User found in database: {bool(row)}")
     if not row or not verify_password(form.password, row.get("password", "")):
-        print(f"[DEBUG] Login failed - invalid credentials")
         error_to = str(request.query_params.get("error_to") or "").strip()
         if error_to.startswith("/") and not error_to.startswith("//"):
             separator = "&" if "?" in error_to else "?"
@@ -1410,7 +1411,6 @@ def login(request: Request, response: Response, form: OAuth2PasswordRequestForm 
         "exp": datetime.utcnow() + timedelta(days=30),
     }
     _save_tokens_file(TOKENS)
-    print(f"[DEBUG] Login successful, token created: {token[:10]}...")
     cookie_options = {
         "key": "volarithm_session",
         "value": token,
@@ -3715,12 +3715,17 @@ def stream_logs(request: Request, user: User = Depends(require_admin)):
 
 
 # --- Static files and landing ---
-app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
 
 _HTML_NO_STORE_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate",
     "Pragma": "no-cache",
 }
+
+
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok"}
 
 
 @app.get("/", response_class=HTMLResponse)
