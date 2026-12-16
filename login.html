@@ -5,66 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta http-equiv="Cache-Control" content="no-store" />
     <title>Sign In &middot; Volarithm</title>
-    <link rel="stylesheet" href="/static/style.css?v=20260726-live-market-r44" />
-    <link rel="stylesheet" href="/static/refinement.css?v=20260726-live-market-r44" />
-    <style>
-        body.login-page{
-            min-height:100vh;
-            display:grid;
-            place-items:center;
-            padding:24px;
-            background:#070c12;
-        }
-        .login-shell{
-            width:min(400px,100%);
-            padding:26px 22px 22px;
-            border:1px solid rgba(144,165,193,.16);
-            border-radius:18px;
-            background:#101821;
-            box-shadow:0 2px 8px rgba(0,0,0,.18);
-        }
-        .login-brand{
-            display:flex;
-            align-items:center;
-            margin-bottom:24px;
-            color:#eef3f9;
-            font-size:14px;
-            font-weight:800;
-            letter-spacing:.08em;
-        }
-        .login-shell h1{ margin:0 0 22px; font-size:24px; }
-        .login-shell label{
-            display:block;
-            margin:0 0 8px;
-            color:#cbd5e1;
-            font-weight:650;
-        }
-        .login-shell input{
-            margin:0 0 18px;
-            min-height:48px;
-        }
-        .login-actions{
-            display:flex;
-            align-items:center;
-            justify-content:space-between;
-            gap:12px;
-            margin-top:2px;
-        }
-        .login-error{
-            margin:0 0 16px;
-            color:#f18484;
-            font-size:13px;
-        }
-        /* Keep the focused login actions crisp; the app-wide button glow is
-           useful for dashboards but reads as an accidental aura here. */
-        body.login-page .login-actions .btn,
-        body.login-page .login-actions .btn:hover,
-        body.login-page .login-actions .btn:focus-visible,
-        body.login-page .login-actions .btn:active{
-            box-shadow:none !important;
-            transform:none !important;
-        }
-    </style>
+    <meta name="theme-color" content="#0B111A" />
+    <script>
+        (()=>{const key='volarithm.appearance.v1';let p={layout:'experimental',mode:'system',palette:'harbor'};try{const s=JSON.parse(localStorage.getItem(key)||'null')||{};if(['original','experimental'].includes(s.layout))p.layout=s.layout;if(['system','light','dark'].includes(s.mode))p.mode=s.mode;if(['harbor','slate','sand'].includes(s.palette))p.palette=s.palette}catch{}const m=p.mode==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):p.mode;const r=document.documentElement;r.dataset.layout=p.layout;r.dataset.mode=m;r.dataset.modePreference=p.mode;r.dataset.palette=p.palette;r.dataset.corners='square'})();
+    </script>
+    <link rel="stylesheet" href="/static/style.css?v=20261215-experimental-production-r8" />
+    <link rel="stylesheet" href="/static/corner-style.css?v=20261216-square-fixed-8" />
 </head>
 <body class="login-page">
     <main class="login-shell">
