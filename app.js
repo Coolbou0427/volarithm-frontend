@@ -1239,10 +1239,14 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         const endMs = Math.max(startMs + 1000, Number(bounds?.endMs || Date.now()));
         let pointerFrame = 0;
         let pendingPointer = null;
+        let activePointerType = 'mouse';
+        let touchHoverTimer = 0;
         const hideHover = ()=>{
             if (pointerFrame) cancelAnimationFrame(pointerFrame);
             pointerFrame = 0;
             pendingPointer = null;
+            if (touchHoverTimer) clearTimeout(touchHoverTimer);
+            touchHoverTimer = 0;
             line.classList.add('hidden');
             dot.classList.add('hidden');
             tip.classList.add('hidden');
@@ -1280,14 +1284,31 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             tip.classList.remove('hidden');
         };
         const queueHover = (evt)=>{
+            activePointerType = evt.pointerType || 'mouse';
+            if (touchHoverTimer) clearTimeout(touchHoverTimer);
+            touchHoverTimer = 0;
             pendingPointer={clientX:evt.clientX,clientY:evt.clientY};
             if(!pointerFrame) pointerFrame=requestAnimationFrame(drawHover);
         };
         stage.addEventListener('pointermove', queueHover, {passive:true});
         stage.addEventListener('pointerenter', queueHover, {passive:true});
         stage.addEventListener('mouseleave', hideHover);
-        stage.addEventListener('pointerleave', hideHover);
-        stage.addEventListener('pointercancel', hideHover);
+        stage.addEventListener('pointerleave', ()=>{
+            if (activePointerType === 'touch') {
+                // Mobile browsers can leave the graph's hit area briefly while
+                // a finger is scrubbing or the page is handing off a scroll.
+                touchHoverTimer = setTimeout(hideHover, 650);
+                return;
+            }
+            hideHover();
+        });
+        stage.addEventListener('pointercancel', ()=>{
+            if (activePointerType === 'touch') {
+                touchHoverTimer = setTimeout(hideHover, 650);
+                return;
+            }
+            hideHover();
+        });
     }
 
     const renderGraph = ()=>{

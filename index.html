@@ -7,7 +7,7 @@
     <script>
         (()=>{const key='volarithm.appearance.v1';let p={layout:'experimental',mode:'system',palette:'harbor'};try{const s=JSON.parse(localStorage.getItem(key)||'null')||{};if(['original','experimental'].includes(s.layout))p.layout=s.layout;if(['system','light','dark'].includes(s.mode))p.mode=s.mode;if(['harbor','slate','sand'].includes(s.palette))p.palette=s.palette;if('motion'in s){delete s.motion;localStorage.setItem(key,JSON.stringify(s))}}catch{}const m=p.mode==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):p.mode;const r=document.documentElement;r.dataset.layout=p.layout;r.dataset.mode=m;r.dataset.modePreference=p.mode;r.dataset.palette=p.palette;r.dataset.corners='square'})();
     </script>
-    <link id="experimental-style" rel="stylesheet" href="/static/style.css?v=20261216-profile-layout-r22" />
+    <link id="experimental-style" rel="stylesheet" href="/static/style.css?v=20261216-touch-chart-r23" />
     <link id="original-style" rel="stylesheet" media="not all" href="/static/style-original.css?v=223fd77-recovered-r4" />
     <link id="original-refinement-style" rel="stylesheet" media="not all" href="/static/refinement-original.css?v=223fd77-recovered-r5" />
     <link rel="stylesheet" href="/static/corner-style.css?v=20261216-square-fixed-9" />
@@ -1111,7 +1111,7 @@
       document.getElementById("original-refinement-style")?.setAttribute("media","all");
     })();
     </script>
-    <script src="/static/app.js?v=20261216-profile-polish-r22"></script>
+    <script src="/static/app.js?v=20261216-mobile-chart-scrub-r23"></script>
 
     <!-- Site Footer (at end of body for sticky-bottom layout) -->
     <footer class="site-footer" role="contentinfo">

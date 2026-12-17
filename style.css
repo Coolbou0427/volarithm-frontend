@@ -195,7 +195,7 @@ html[data-layout="original"] .ta-account-details:not([hidden]){background:var(--
 .ym-btc-move{display:inline-flex;align-items:center;gap:4px;font-variant-numeric:tabular-nums}.ym-btc-label{font-size:10px;font-weight:700;letter-spacing:.045em}.ym-btc-arrow{width:15px;height:15px;flex:0 0 auto;overflow:visible;transition:transform .22s cubic-bezier(.2,.75,.25,1)}.ym-btc-arrow path{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.ym-btc-move.neg .ym-btc-arrow{transform:rotate(180deg)}
 .ym-mini-title{display:none}
 .ym-graph-wrap{min-width:0;margin-top:2px;border-top:1px solid var(--line)}
-.ym-graph-stage{position:relative;width:100%;height:220px;min-width:0}
+.ym-graph-stage{position:relative;width:100%;height:220px;min-width:0;touch-action:pan-y}
 .ym-graph{display:block;width:100%;height:100%;overflow:visible}
 .ym-grid{stroke:color-mix(in srgb,var(--muted) 25%,transparent);stroke-width:1}
 .ym-line{fill:none;stroke:var(--accent);stroke-width:2.4;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
@@ -471,7 +471,7 @@ html[data-layout="experimental"] .ta-admin-role>input:disabled+.ta-role-check{op
 
 /* Market chart: keep graph geometry crisp, generous, and easy to track. */
 html[data-layout="experimental"] .ym-graph-wrap{margin-top:8px;padding-top:0;border-top:0}
-html[data-layout="experimental"] .ym-graph-stage{height:286px}
+html[data-layout="experimental"] .ym-graph-stage{height:286px;touch-action:none}
 html[data-layout="experimental"] .ym-grid-mid{stroke:color-mix(in srgb,var(--muted) 37%,transparent)}
 html[data-layout="experimental"] .ym-ylabels{position:absolute;inset:0 0 0 auto;width:48px;pointer-events:none;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
 html[data-layout="experimental"] .ym-ylabels span{position:absolute;right:2px;line-height:1;transform:translateY(-50%)}
@@ -495,8 +495,8 @@ html[data-layout="experimental"] #page-home .public-stats .stat-label{font-size:
 html[data-layout="experimental"] #page-home .public-stats .stat .v{font-size:24px;line-height:1.2;letter-spacing:-.025em}
 html[data-layout="experimental"] #page-home .info-row{padding-right:0;padding-left:0;border-top:0;border-bottom:1px solid var(--line)}
 html[data-layout="experimental"] #page-home .about-hero{border-bottom:1px solid var(--line)}
-@media(max-width:760px){html[data-layout="experimental"] .ym-graph-stage{height:248px}html[data-layout="experimental"] #page-home .about-hero{grid-template-columns:minmax(0,1fr) minmax(175px,32%);column-gap:22px}}
-@media(max-width:620px){html[data-layout="experimental"] .ym-graph-stage{height:218px}html[data-layout="experimental"] #page-home .about-hero{grid-template-columns:minmax(0,1fr);gap:14px}html[data-layout="experimental"] #page-home .public-stats{grid-column:1;grid-row:2;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:12px 0 0;border:0;border-top:1px solid var(--line)}html[data-layout="experimental"] #page-home .public-stats .stat{padding:8px 9px}html[data-layout="experimental"] #page-home .public-stats .stat+.stat{border:0;border-left:1px solid var(--line);border-top:0}}
+@media(max-width:760px){html[data-layout="experimental"] .ym-graph-stage{height:248px;touch-action:none}html[data-layout="experimental"] #page-home .about-hero{grid-template-columns:minmax(0,1fr) minmax(175px,32%);column-gap:22px}}
+@media(max-width:620px){html[data-layout="experimental"] .ym-graph-stage{height:218px;touch-action:none}html[data-layout="experimental"] #page-home .about-hero{grid-template-columns:minmax(0,1fr);gap:14px}html[data-layout="experimental"] #page-home .public-stats{grid-column:1;grid-row:2;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:12px 0 0;border:0;border-top:1px solid var(--line)}html[data-layout="experimental"] #page-home .public-stats .stat{padding:8px 9px}html[data-layout="experimental"] #page-home .public-stats .stat+.stat{border:0;border-left:1px solid var(--line);border-top:0}}
 
 /* Keep loading placeholders in the same flow and gutters as the chart. */
 .polymarket-chart-frame:has(.market-skel-card){min-height:300px!important}
