@@ -7,10 +7,11 @@
     <script>
         (()=>{const key='volarithm.appearance.v1';let p={layout:'experimental',mode:'system',palette:'harbor'};try{const s=JSON.parse(localStorage.getItem(key)||'null')||{};if(['original','experimental'].includes(s.layout))p.layout=s.layout;if(['system','light','dark'].includes(s.mode))p.mode=s.mode;if(['harbor','slate','sand'].includes(s.palette))p.palette=s.palette;if('motion'in s){delete s.motion;localStorage.setItem(key,JSON.stringify(s))}}catch{}const m=p.mode==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):p.mode;const r=document.documentElement;r.dataset.layout=p.layout;r.dataset.mode=m;r.dataset.modePreference=p.mode;r.dataset.palette=p.palette;r.dataset.corners='square'})();
     </script>
-    <link id="experimental-style" rel="stylesheet" href="/static/style.css?v=20261216-touch-chart-r23" />
+    <link id="experimental-style" rel="stylesheet" href="/static/style.css?v=profile-r34" />
     <link id="original-style" rel="stylesheet" media="not all" href="/static/style-original.css?v=223fd77-recovered-r4" />
-    <link id="original-refinement-style" rel="stylesheet" media="not all" href="/static/refinement-original.css?v=223fd77-recovered-r5" />
+    <link id="original-refinement-style" rel="stylesheet" media="not all" href="/static/refinement-original.css?v=20261216-system-light-r6" />
     <link rel="stylesheet" href="/static/corner-style.css?v=20261216-square-fixed-9" />
+    <link rel="stylesheet" href="/static/chart-trades.css?v=6" />
     <!-- The live market chart is rendered from current data; Polymarket iframe is the fallback. -->
     <style>
         /* Prevent initial flash of the wrong page before JS routing runs */
@@ -116,10 +117,27 @@
             <section class="card market-panel" aria-labelledby="market-title">
                 <div class="section-heading-row panel-head market-heading-row">
                     <h3 id="market-title">Today's market</h3>
+                    <label class="trade-label-toggle">
+                        <span class="switch"><input id="show-trade-labels" type="checkbox" role="switch" checked autocomplete="off"><span class="slider"></span></span>
+                        Trade labels
+                    </label>
                     <a class="market-source" href="https://polymarket.com" target="_blank" rel="noopener">View on Polymarket ↗</a>
                 </div>
                 <div class="market-embed-shell">
                     <div class="polymarket-chart-frame" id="polymarket-embed-host" role="region" aria-label="Bitcoin market price chart"></div>
+                </div>
+            </section>
+            <section class="card trade-history-card activity-panel" aria-labelledby="activity-title">
+                <div class="trade-history-heading panel-head">
+                    <h3 id="activity-title">Activity</h3><span id="trade-count" class="trade-count" aria-live="polite">Loading activity</span>
+                </div>
+                <div id="user-empty" class="empty-state activity-empty hidden" aria-live="polite">
+                    <div class="empty-icon" aria-hidden="true">&#128196;</div>
+                    <div class="empty-title">No trades to show yet</div>
+                    <div class="empty-desc">When the bot makes trades, they will appear here. Check back soon.</div>
+                </div>
+                <div class="activity-scroll hidden" id="trades-wrap" tabindex="0" role="region" aria-label="Trade activity">
+                    <ul id="trades-body" class="activity-list"></ul>
                 </div>
             </section>
             <section class="card daily-pnl-card pnl-panel" aria-labelledby="daily-pnl-title" aria-live="polite">
@@ -128,135 +146,121 @@
                 </div>
                 <div class="daily-pnl-list" id="daily-pnl-list" role="list" aria-label="Finalized daily profit and loss"></div>
             </section>
-            <section class="card trade-history-card activity-panel" aria-labelledby="activity-title">
-                <div class="trade-history-heading panel-head">
-                    <h3 id="activity-title">Activity</h3><span id="trade-count" class="trade-count" aria-live="polite">Loading activity</span>
-                </div>
-                <div id="user-empty" class="empty-state activity-empty" aria-live="polite">
-                    <div class="empty-icon" aria-hidden="true">&#128196;</div>
-                    <div class="empty-title">No trades to show yet</div>
-                    <div class="empty-desc">When the bot makes trades, they will appear here. Check back soon.</div>
-                </div>
-                <div class="table-wrap activity-scroll" id="trades-wrap" tabindex="0" aria-label="Scrollable confirmed trade activity">
-                    <table>
-                        <thead><tr><th>Time</th><th>Event</th><th>Size</th><th>Price</th><th>USD</th></tr></thead>
-                        <tbody id="trades-body"></tbody>
-                    </table>
-                </div>
-            </section>
         </div>
     </section>
 
         <!-- Profile page -->
         <section id="page-profile" class="page">
             <div class="page-shell-heading profile-page-heading">
-                <span class="section-kicker">Identity &amp; access</span>
                 <h2>Profile</h2>
-                <p>Manage your account, wallet connection, and trading permissions.</p>
             </div>
-            <div class="profile-layout profile-workspace">
-                <div class="card profile-card" id="account-card">
+            <div class="profile-workspace">
+                <div class="profile-sidebar">
                     <form id="pf-settings-form" autocomplete="off" novalidate>
-            <div class="settings-card-heading profile-card-head"><div><h3 class="acct-heading">Account</h3><p>Personal details and display preferences</p></div></div>
-            <div class="account-panel profile-account-grid">
-                    <label id="pf-username-label">Username</label>
-                    <div class="acct-inline-edit" id="pf-username-row">
-                        <div class="username-wrap">
-                            <div id="pf-username-view" class="readonly-value username-value"></div>
-                            <button id="pf-edit-username" class="icon-btn username-pencil" type="button" title="Edit username" aria-label="Edit username">&#9998;</button>
+                        <div class="profile-identity">
+                            <span id="pf-initial" aria-hidden="true"></span>
+                            <div><span class="profile-caption">Username</span><strong id="pf-username-view"></strong></div>
+                            <button id="pf-edit-username" class="profile-edit" type="button" title="Edit username" aria-label="Edit username">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 4 4M4 20l4.5-1 12-12a2.8 2.8 0 0 0-4-4l-12 12Z"/></svg>
+                            </button>
                         </div>
-                    </div>
-                    <label for="pf-timezone" id="pf-timezone-label">Timezone</label>
-                    <div class="tz-select" id="pf-timezone-ui">
-                        <button type="button" id="pf-timezone-btn" class="tz-select-btn" aria-haspopup="listbox" aria-expanded="false">
-                            <span id="pf-timezone-btn-label">PST</span>
-                            <svg class="dropdown-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
+                        <label for="pf-timezone" id="pf-timezone-label">Time zone</label>
+                        <div class="tz-select" id="pf-timezone-ui">
+                            <button type="button" id="pf-timezone-btn" class="tz-select-btn" aria-labelledby="pf-timezone-label pf-timezone-btn-label" aria-haspopup="listbox" aria-expanded="false">
+                                <span id="pf-timezone-btn-label">PST</span>
+                                <svg class="dropdown-chevron" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" /></svg>
+                            </button>
+                            <div id="pf-timezone-menu" class="tz-select-menu hidden" role="listbox" aria-label="Timezone options"></div>
+                        </div>
+                        <select id="pf-timezone" class="sr-only-select" aria-labelledby="pf-timezone-label"></select>
+                        <button id="pf-open-pass" class="btn outline" type="button">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+                            Change password
                         </button>
-                        <div id="pf-timezone-menu" class="tz-select-menu hidden" role="listbox" aria-label="Timezone options"></div>
-                    </div>
-                    <select id="pf-timezone" class="sr-only-select" aria-labelledby="pf-timezone-label"></select>
-                    <div class="profile-account-actions">
-                        <button id="pf-open-pass" class="btn outline" type="button">Change Password</button>
-                        <button id="pf-save-settings" class="btn primary" type="submit">Save Settings</button>
-                    </div>
-                    </div>
                     </form>
+                    <section class="profile-wallet" aria-labelledby="profile-wallet-heading">
+                        <h3 id="profile-wallet-heading">Wallet connection</h3>
+                        <dl class="profile-addresses">
+                            <div><dt>Funder wallet</dt><dd id="pf-tr-funder" data-value="">Not set</dd></div>
+                            <div><dt>Safe wallet</dt><dd id="pf-tr-safe" data-value="">Not set</dd></div>
+                        </dl>
+                        <div class="profile-actions">
+                            <button class="btn outline" id="pf-tr-connect-wallet" type="button">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 7V4H6a3 3 0 0 0 0 6h15v11H6a3 3 0 0 1-3-3V7m18 6h-5a2 2 0 0 0 0 4h5"/></svg>
+                                Connect wallet
+                            </button>
+                            <button class="btn outline" id="pf-tr-clear-funder" type="button" aria-label="Clear wallet addresses">Clear</button>
+                        </div>
+                    </section>
                 </div>
-
-                <div class="card profile-card" id="profile-trading-card">
-                    <div class="settings-card-heading profile-card-head"><div><h3>Trading account</h3><p>Authorization, signer keys, and connected wallets</p></div></div>
-                    <div class="profile-trading-panel">
-                        <div class="profile-enabled-row">
-                            <div class="profile-enable-copy"><span>Enable My Trading</span><small>Allow the bot to place orders for this account</small></div>
-                            <div class="ta-enabled-wrap">
-                                <label class="switch ta-switch profile-switch">
-                                    <input type="checkbox" id="pf-tr-enabled" />
-                                    <span class="slider"></span>
-                                </label>
-                                <span id="pf-tr-enabled-label" class="profile-toggle-label">Enabled</span>
+                <div id="profile-trading-card">
+                    <section class="profile-trading-header">
+                        <div>
+                            <h3 id="pf-tr-heading">Automated trading</h3>
+                            <p id="pf-tr-help">Allow the bot to place orders for this account.</p>
+                        </div>
+                        <div class="profile-permission">
+                            <span id="pf-tr-enabled-label" class="profile-toggle-label"></span>
+                            <label class="switch profile-switch">
+                                <input type="checkbox" id="pf-tr-enabled" role="switch" aria-labelledby="pf-tr-heading" disabled />
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </section>
+                    <section class="profile-signing">
+                        <h3><label for="pf-tr-auth-mode">Signing method</label></h3>
+                        <div class="profile-signing-controls">
+                            <div>
+                                <select id="pf-tr-auth-mode" class="input">
+                                    <option value="session_key">Session keys</option>
+                                    <option value="private_key">Wallet private key</option>
+                                </select>
+                            </div>
+                            <div class="profile-private-key-actions hidden">
+                                <span id="pf-tr-private-key-indicator" class="key-indicator"></span>
+                                <button class="btn outline" id="pf-tr-clear-private-key" type="button">Clear private key</button>
                             </div>
                         </div>
-                        <div class="profile-settings-grid">
-                            <section class="profile-access-section">
-                                    <div class="profile-subheading"><span>Authorization</span><small>How orders are signed</small></div>
-                                <div class="profile-auth-stack">
-                                    <label for="pf-tr-auth-mode">Signing method
-                                        <select id="pf-tr-auth-mode" class="input">
-                                            <option value="session_key">Session Keys</option>
-                                            <option value="private_key">Wallet Private Key</option>
-                                        </select>
-                                    </label>
-                                    <label id="pf-tr-private-key-wrap" for="pf-tr-private-key">Wallet Private Key
-                                        <input id="pf-tr-private-key" class="input" type="password" autocomplete="off" placeholder="Not set" />
-                                    </label>
-                                    <div class="profile-private-key-actions">
-                                        <span id="pf-tr-private-key-indicator" class="key-indicator">No private key configured</span>
-                                        <button class="btn outline" id="pf-tr-clear-private-key" type="button">Clear Private Key</button>
-                                    </div>
-                                </div>
-                            </section>
-                            <section class="profile-wallet-section">
-                                <div class="profile-subheading"><span>Wallet connection</span><small>Funding and Safe addresses</small></div>
-                                <div class="profile-wallet-actions">
-                                    <button class="btn outline" id="pf-tr-connect-wallet" type="button">Connect Wallet</button>
-                                    <button class="btn outline" id="pf-tr-clear-funder" type="button">Clear</button>
-                                </div>
-                                <div class="profile-address-stack">
-                                    <label class="profile-funder-wrap">Funder Wallet Address
-                                        <div id="pf-tr-funder" class="readonly-value" data-value="">Not set</div>
-                                    </label>
-                                    <label class="profile-safe-wrap">Safe Wallet Address
-                                        <div id="pf-tr-safe" class="readonly-value" data-value="">Not set</div>
-                                    </label>
-                                </div>
-                            </section>
+                        <label id="pf-tr-private-key-wrap" class="hidden" for="pf-tr-private-key">Wallet private key
+                            <input id="pf-tr-private-key" class="input" type="password" autocomplete="off" placeholder="Enter private key" />
+                        </label>
+                    </section>
+                    <section class="profile-credentials" aria-labelledby="profile-keys-heading">
+                        <h3 id="profile-keys-heading">Session keys</h3>
+                        <p id="pf-tr-meta" aria-live="polite"></p>
+                        <div class="profile-credential">
+                            <div class="profile-key-info">
+                                <strong>Trading key</strong>
+                                <span id="pf-tr-trading-indicator" class="key-indicator"></span>
+                                <small id="pf-tr-trading-expiry"></small>
+                            </div>
+                            <div class="profile-actions">
+                                <button class="btn outline" id="pf-tr-generate-trading" type="button" aria-label="Set trading session key">Set key</button>
+                                <button class="btn outline" id="pf-tr-clear-trading" type="button" aria-label="Revoke trading session key">Revoke</button>
+                            </div>
                         </div>
-                        <section class="profile-session-section">
-                            <div class="profile-subheading"><span>Session keys</span><small>Optional delegated signing credentials</small></div>
-                            <div class="profile-key-grid profile-key-grid-equal">
-                                <button class="btn outline" id="pf-tr-generate-trading" type="button">Set Trading Session Key</button>
-                                <button class="btn outline" id="pf-tr-generate-fee" type="button">Set Fee Session Key</button>
-                                <button class="btn outline" id="pf-tr-clear-trading" type="button">Revoke Trading Key</button>
-                                <button class="btn outline" id="pf-tr-clear-fee" type="button">Revoke Fee Key</button>
+                        <div class="profile-credential">
+                            <div class="profile-key-info">
+                                <strong>Fee key</strong>
+                                <span id="pf-tr-fee-indicator" class="key-indicator"></span>
+                                <small id="pf-tr-fee-expiry"></small>
                             </div>
-                            <div class="profile-key-status-row">
-                                <span id="pf-tr-trading-indicator" class="key-indicator">Trading key not set</span>
-                                <span id="pf-tr-fee-indicator" class="key-indicator">Fee key not set</span>
+                            <div class="profile-actions">
+                                <button class="btn outline" id="pf-tr-generate-fee" type="button" aria-label="Set fee session key">Set key</button>
+                                <button class="btn outline" id="pf-tr-clear-fee" type="button" aria-label="Revoke fee session key">Revoke</button>
                             </div>
-                            <div id="pf-tr-meta" class="trading-account-meta"></div>
-                        </section>
-                    </div>
-                    <div class="row profile-tr-save-row">
-                        <button class="btn primary" id="pf-tr-save-settings" type="button">Save Trading Settings</button>
-                    </div>
+                        </div>
+                    </section>
                 </div>
-                <div class="card profile-card danger-card" id="delete-account-card">
-                    <div class="settings-card-heading profile-card-head danger-heading"><span class="settings-card-index">!</span><div><h3>Danger zone</h3><p>Permanent account actions</p></div></div>
-                    <p class="danger-copy">
-                        Once you delete your account, there is no going back. This action cannot be undone.
-                    </p>
-                    <div class="danger-actions">
-                        <button id="pf-delete-account" class="btn emergency">Delete Account</button>
+                <div id="profile-unsaved-bar" class="profile-unsaved-bar hidden" role="status" aria-live="polite">
+                    <span>You have unsaved profile changes.</span>
+                    <button id="profile-discard-changes" class="btn outline" type="button">Discard</button>
+                    <button id="profile-save-changes" class="btn primary" type="button">Save changes</button>
+                </div>
+                <div id="delete-account-card" style="display:none">
+                    <div class="profile-delete">
+                        <div><h3>Delete account</h3><p>Deleting your account is permanent and cannot be undone.</p></div>
+                        <button id="pf-delete-account" class="btn danger" type="button">Delete account</button>
                     </div>
                 </div>
             </div>
@@ -499,10 +503,10 @@
     <dialog class="dialog appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-title">
         <h2 id="appearance-title">Appearance</h2>
         <p>Choose a layout, color mode, and palette.</p>
-        <div class="appearance-preview"><span id="appearance-summary">Experimental · Harbor · Dark</span></div>
+        <div class="appearance-preview"><span id="appearance-summary">New · Harbor · Dark</span></div>
         <fieldset class="theme-group"><legend>Layout</legend><div class="radio-row layout-row">
-            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="original"><span><strong>Original</strong><small>Current production layout</small></span></label>
-            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="experimental"><span><strong>Experimental</strong><small>Updated Volarithm workspace</small></span></label>
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="original"><span><strong>Original</strong><small>The old look</small></span></label>
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="experimental"><span><strong>New</strong><small>New website look</small></span></label>
         </div></fieldset>
         <fieldset class="theme-group"><legend>Mode</legend><div class="radio-row">
             <label class="radio-choice"><input type="radio" name="live-mode" value="system">System</label><label class="radio-choice"><input type="radio" name="live-mode" value="light">Light</label><label class="radio-choice"><input type="radio" name="live-mode" value="dark">Dark</label>
@@ -735,7 +739,6 @@
         <!-- Profile page -->
         <section id="page-profile" class="page">
             <div class="page-shell-heading profile-page-heading">
-                <span class="section-kicker">Identity &amp; access</span>
                 <h2>Profile</h2>
                 <p>Manage your account, wallet connection, and trading permissions.</p>
             </div>
@@ -762,7 +765,6 @@
                     <select id="pf-timezone" class="sr-only-select" aria-labelledby="pf-timezone-label"></select>
                     <div class="profile-account-actions">
                         <button id="pf-open-pass" class="btn outline" type="button">Change Password</button>
-                        <button id="pf-save-settings" class="btn primary" type="submit">Save Settings</button>
                     </div>
                     </div>
                     </form>
@@ -831,9 +833,12 @@
                             <div id="pf-tr-meta" class="trading-account-meta"></div>
                         </section>
                     </div>
-                    <div class="row profile-tr-save-row">
-                        <button class="btn primary" id="pf-tr-save-settings" type="button">Save Trading Settings</button>
-                    </div>
+
+                </div>
+                <div id="profile-unsaved-bar" class="profile-unsaved-bar hidden" role="status" aria-live="polite">
+                    <span>You have unsaved profile changes.</span>
+                    <button id="profile-discard-changes" class="btn outline" type="button">Discard</button>
+                    <button id="profile-save-changes" class="btn primary" type="button">Save changes</button>
                 </div>
                 <div class="card narrow" id="delete-account-card" style="margin-top:48px; margin-bottom:48px; border-color:#555; max-width:560px; padding:16px 28px 20px;">
                     <div class="settings-card-heading danger-heading"><span class="settings-card-index">!</span><div><h3 style="color:#999; margin-bottom:0;">Danger Zone</h3><p>Permanent account actions</p></div></div>
@@ -1082,10 +1087,10 @@
     <dialog class="dialog appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-title">
         <h2 id="appearance-title">Appearance</h2>
         <p>Choose a layout, color mode, and palette.</p>
-        <div class="appearance-preview"><span id="appearance-summary">Experimental · Harbor · Dark</span></div>
+        <div class="appearance-preview"><span id="appearance-summary">New · Harbor · Dark</span></div>
         <fieldset class="theme-group"><legend>Layout</legend><div class="radio-row layout-row">
-            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="original"><span><strong>Original</strong><small>Current production layout</small></span></label>
-            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="experimental"><span><strong>Experimental</strong><small>Updated Volarithm workspace</small></span></label>
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="original"><span><strong>Original</strong><small>The old look</small></span></label>
+            <label class="radio-choice layout-choice"><input type="radio" name="live-layout" value="experimental"><span><strong>New</strong><small>New website look</small></span></label>
         </div></fieldset>
         <fieldset class="theme-group"><legend>Mode</legend><div class="radio-row">
             <label class="radio-choice"><input type="radio" name="live-mode" value="system">System</label><label class="radio-choice"><input type="radio" name="live-mode" value="light">Light</label><label class="radio-choice"><input type="radio" name="live-mode" value="dark">Dark</label>
@@ -1111,7 +1116,7 @@
       document.getElementById("original-refinement-style")?.setAttribute("media","all");
     })();
     </script>
-    <script src="/static/app.js?v=20261216-mobile-chart-scrub-r23"></script>
+    <script src="/static/app.js?v=profile-r34"></script>
 
     <!-- Site Footer (at end of body for sticky-bottom layout) -->
     <footer class="site-footer" role="contentinfo">

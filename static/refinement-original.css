@@ -1018,6 +1018,15 @@ html[data-palette="slate"][data-mode="light"]{--color-1:#F1F3F5;--color-2:#FFFFF
 html[data-palette="sand"][data-mode="dark"]{--color-1:#171513;--color-2:#211F1B;--color-3:#D8CDBB;--color-4:#FAF6EF;--color-5:#EFC28A;--bg:#171513;--panel:#211F1B;--panel-2:#1A1816;--text:#FAF6EF;--muted:#D8CDBB;--primary:#EFC28A;--primary-2:#312D26;--accent:#EFC28A;--border:#453F35;--ok:#63DFA4;--warn:#F6C570}
 html[data-palette="sand"][data-mode="light"]{--color-1:#F7F4EE;--color-2:#FFFDF9;--color-3:#594E41;--color-4:#2C261F;--color-5:#83501F;--bg:#F7F4EE;--panel:#FFFDF9;--panel-2:#FBFAF6;--text:#2C261F;--muted:#594E41;--primary:#83501F;--primary-2:#F1E9DB;--accent:#83501F;--border:#DFD6C8;--ok:#14643C;--warn:#804A00}
 
+/* The recovered Original stylesheet has a few late hard-coded dark surfaces.
+   Rebind its page chrome to the selected/system palette so light mode follows
+   the OS preference as the Experimental layout already does. */
+html[data-layout="original"] body{background:var(--bg)!important;color:var(--text)}
+html[data-layout="original"] body .app-header{background:var(--bg)!important;color:var(--text);border-bottom-color:var(--border)!important;box-shadow:0 1px 0 color-mix(in srgb,var(--border) 40%,transparent)}
+html[data-layout="original"] body .site-footer{background:var(--bg)!important;color:var(--muted);border-top-color:var(--border)!important}
+html[data-layout="original"][data-mode="light"] body{color-scheme:light}
+html[data-layout="original"][data-mode="dark"] body{color-scheme:dark}
+
 
 /* Use the same animated SVG chevron in Original as Experimental. */
 body .user-menu .user-btn::before{content:none!important;display:none!important}

@@ -2612,27 +2612,20 @@ def reorder_trading_accounts(payload: TradingReorderRequest, user: User = Depend
 def all_trades(user: User = Depends(require_admin)):
     """Return combined recent trades across all accounts (admin only)."""
     trades = []
+    excluded = {"chart_cache", "test", "performance_audit", "founders_launch", "ml_research_development"}
     for d in STATE.iterdir():
         if not d.is_dir():
             continue
         # Skip non-account directories
         name = d.name
-        if name.lower() in {"chart_cache"} or name.startswith(".") or name.startswith("_"):
+        if name.lower() in excluded or name.startswith(".") or name.startswith("_"):
             continue
         ledger = d / "trades.jsonl"
         recs = _read_jsonl(ledger, limit=5000)
         for r in recs:
-            r2 = dict(r)
-            r2["account"] = d.name
-            trades.append(r2)
-    # Sort by timestamp if present
-    def _key(rec):
-        ts = rec.get("ts")
-        try:
-            return datetime.fromisoformat(ts)
-        except Exception:
-            return datetime.min
-    trades.sort(key=_key, reverse=True)
+            trades.append(_activity_record(r, d.name))
+    trades.sort(key=lambda rec: rec["_sort_ts"], reverse=True)
+    trades = [{key: value for key, value in rec.items() if key != "_sort_ts"} for rec in trades[:5000]]
     return {"trades": trades}
 
 
@@ -3095,7 +3088,8 @@ def list_accounts(user: User = Depends(get_current_user)):
     if not user.is_admin:
         return {"accounts": [user.username] if (STATE / user.username).exists() or True else []}
 
-    excluded = {"chart_cache", "performance_audit", "test", "founders_launch", "ml_research_development"}
+    # The test login is selectable on its own, but excluded from aggregate trades.
+    excluded = {"chart_cache", "performance_audit", "founders_launch", "ml_research_development"}
     names = set()
     db = {}
     # Folders under state
@@ -3130,7 +3124,49 @@ def account_trades(name: str, user: User = Depends(get_current_user)):
     if not user.is_admin and user.username != name:
         raise HTTPException(status_code=403, detail="Forbidden")
     ledger = STATE / name / "trades.jsonl"
-    return {"trades": _read_jsonl(ledger, limit=2000)}
+    trades = [_activity_record(record, name) for record in _read_jsonl(ledger, limit=50000)]
+    if name == "test":
+        # Chart samples live outside the confirmed ledger and expire at market close.
+        preview = STATE / "test" / "preview.jsonl"
+        market_date = _active_market_date().isoformat()
+        try:
+            with preview.open(encoding="utf-8") as rows:
+                for line in rows:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("dry_run") is True and row.get("market_date") == market_date:
+                        trades.append(_activity_record(row, name))
+        except FileNotFoundError:
+            pass
+    trades.sort(key=lambda rec: rec["_sort_ts"], reverse=True)
+    trades = [{key: value for key, value in rec.items() if key != "_sort_ts"} for rec in trades[:2000]]
+    return {"trades": trades}
+
+
+def _activity_record(record: dict, account: str) -> dict:
+    timestamp = None
+    time_source = "unknown"
+    for field, source in (("ts", "execution"), ("execution_time", "execution"), ("recorded_at", "recorded")):
+        raw_ts = record.get(field)
+        if not raw_ts:
+            continue
+        try:
+            candidate = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+            if candidate.tzinfo is None:
+                candidate = candidate.replace(tzinfo=timezone.utc)
+            timestamp = candidate.astimezone(timezone.utc)
+            time_source = source
+            break
+        except (TypeError, ValueError):
+            continue
+    row = dict(record)
+    row["account"] = account
+    row["ts"] = timestamp.isoformat().replace("+00:00", "Z") if timestamp else ""
+    row["time_source"] = time_source
+    row["_sort_ts"] = timestamp.timestamp() if timestamp and timestamp.year >= 1970 else 0
+    return row
 
 
 def _active_market_date():
@@ -3772,17 +3808,33 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
     except Exception as e:
         print(f"Error user summary account cache: {e}")
     current_stake = home_snapshot.get("current_stake")
+    stake_source = "stored_session_budget" if current_stake is not None else "pending"
+    if name.casefold() == "founders":
+        try:
+            pacific_now = datetime.now(PACIFIC_TZ)
+            r09_day = (pacific_now.date() if pacific_now.hour >= 9 else pacific_now.date() - timedelta(days=1)).isoformat()
+            runtime_path = STATE / "Founders" / "r09_runtime.json"
+            runtime = json.loads(runtime_path.read_text(encoding="utf-8")) if runtime_path.exists() else {}
+            prepared = (runtime.get("sessions", {}).get(r09_day, {}).get("prepared", {})
+                        if isinstance(runtime.get("sessions"), dict) else {})
+            if isinstance(prepared, dict) and isinstance(prepared.get("fee_inclusive_cap"), (int, float)):
+                current_stake = max(0.0, float(prepared["fee_inclusive_cap"]))
+                stake_source = "r09_current_session_budget"
+            else:
+                current_stake = None
+                stake_source = "pending"
+        except (OSError, ValueError, TypeError):
+            current_stake = None
+            stake_source = "pending"
     if current_stake is None:
         try:
             session_path = STATE / name / "session_state.json"
             session_state = json.loads(session_path.read_text(encoding="utf-8")) if session_path.exists() else {}
-            current_stake = float(session_state.get("session_stake") or 0.0)
-            if current_stake <= 0:
-                current_stake = None
+            if name.casefold() != "founders" and session_state.get("session_stake") is not None:
+                current_stake = max(0.0, float(session_state["session_stake"]))
+                stake_source = "session_state"
         except Exception:
             current_stake = None
-    if current_stake is None and usdc_balance is not None:
-        current_stake = max(1.0, float(usdc_balance) * 0.15)
     # Profit includes confirmed cash flow through the last completed Pacific
     # market session, not open buys or marked positions from today's session.
     if home_snapshot.get("profit") is not None:
@@ -3829,6 +3881,7 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
         "eoa_address": eoa_address,
         "deposit_address": deposit_address,
         "current_stake": current_stake,
+        "current_stake_source": stake_source,
         "current_position_cost": cost["UP"]["usd_cost"] + cost["DOWN"]["usd_cost"],
         "current_position_value": up_val + dn_val,
         "safe_balance_source": "combined_polygon_collateral" if usdc_balance is not None else "polymarket_holdings",

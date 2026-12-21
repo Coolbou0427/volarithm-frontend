@@ -4,7 +4,8 @@ const tokenKey = 'authToken';
 let isAdmin = false;
 let currentUsername = '';
 // Default to PST if not set
-let userTimezone = 'America/Los_Angeles';
+const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles';
+let userTimezone = browserTimezone;
 let marketLiveTimer = null;
 const MARKET_LIVE_REFRESH_MS = 30000;
 const MARKET_SERIES_REFRESH_MS = 60000;
@@ -20,6 +21,10 @@ const USER_STATS_CACHE_MS = 15000;
 let sessionAuthenticated = false;
 let viewingAccountSelection = null;
 let tradesRequestId = 0;
+let currentActivityTrades = [];
+let currentActivitySignature = '';
+let currentActivityAccount = '';
+let activityRefreshTimer = null;
 let tradingScheduledState = null;
 
 const appearanceKey='volarithm.appearance.v1';
@@ -35,10 +40,14 @@ function readAppearance(){
     }catch{return {...appearanceDefaults};}
 }
 let appearance=readAppearance();
-// Drop the old optional motion preference; all interactive chevrons use full motion.
+// Discard retired options from previously saved preferences.
 try {
     const saved=JSON.parse(localStorage.getItem(appearanceKey)||'null')||{};
-    if ('motion' in saved) { delete saved.motion; localStorage.setItem(appearanceKey,JSON.stringify(saved)); }
+    if ('motion' in saved || 'tradeMarkers' in saved) {
+        delete saved.motion;
+        delete saved.tradeMarkers;
+        localStorage.setItem(appearanceKey,JSON.stringify(saved));
+    }
 } catch {}
 function placeAdminCommands(){
     const target = appearance.layout === 'original'
@@ -82,9 +91,9 @@ function applyAppearance(save=true){
     document.querySelectorAll('input[name="live-mode"]').forEach(input=>input.checked=input.value===appearance.mode);
     document.querySelectorAll('input[name="live-palette"]').forEach(input=>input.checked=input.value===appearance.palette);
     const summary=document.getElementById('appearance-summary');
-    if(summary) summary.textContent=`${appearance.layout[0].toUpperCase()+appearance.layout.slice(1)} · ${appearance.palette[0].toUpperCase()+appearance.palette.slice(1)} · ${resolved[0].toUpperCase()+resolved.slice(1)}`;
+    if(summary) summary.textContent=`${(appearance.layout==='experimental'?'New':'Original')} · ${appearance.palette[0].toUpperCase()+appearance.palette.slice(1)} · ${resolved[0].toUpperCase()+resolved.slice(1)}`;
     const button=document.getElementById('appearance-button');
-    if(button) button.setAttribute('aria-label',`Appearance, ${appearance.layout}, ${appearance.palette}, ${resolved}`);
+    if(button) button.setAttribute('aria-label',`Appearance, ${appearance.layout==='experimental'?'New':'Original'}, ${appearance.palette}, ${resolved}`);
     const meta=document.querySelector('meta[name="theme-color"]'); if(meta) meta.content=getComputedStyle(root).getPropertyValue('--bg').trim()||'#0B111A';
     if(save){try{localStorage.setItem(appearanceKey,JSON.stringify(appearance));}catch{}}
     if(save && previousLayout!==appearance.layout) window.location.reload();
@@ -92,6 +101,9 @@ function applyAppearance(save=true){
 applyAppearance(false);
 const appearanceDialog=document.getElementById('appearance-dialog');
 document.getElementById('appearance-button')?.addEventListener('click',()=>appearanceDialog?.showModal());
+appearanceDialog?.addEventListener('click',event=>{
+    if (event.target === appearanceDialog) appearanceDialog.close();
+});
 document.getElementById('polymarket-embed-host')?.addEventListener('click',(event)=>{
     if (!event.target.closest('.market-retry')) return;
     stopMarketLiveUpdates();
@@ -101,8 +113,13 @@ document.querySelectorAll('input[name="live-layout"]').forEach(input=>input.addE
 document.querySelectorAll('input[name="live-mode"]').forEach(input=>input.addEventListener('change',()=>{appearance.mode=input.value;applyAppearance();}));
 document.querySelectorAll('input[name="live-palette"]').forEach(input=>input.addEventListener('change',()=>{appearance.palette=input.value;applyAppearance();}));
 appearanceDialog?.querySelector('[data-close]')?.addEventListener('click',()=>appearanceDialog.close());
+appearanceDialog?.addEventListener('keydown',event=>{
+    if (event.key === 'Escape' && appearanceDialog.open){
+        event.preventDefault();
+        appearanceDialog.close();
+    }
+});
 window.matchMedia?.('(prefers-color-scheme: light)').addEventListener?.('change',()=>{if(appearance.mode==='system')applyAppearance(false);});
-
 // Close both dropdown menus (hamburger and user) and reset caret state
 function closeMenus(){
     const userDrop = document.getElementById('user-menu-drop');
@@ -138,7 +155,7 @@ function showToast(message, kind='success', ms=2400){
 
 // Timezone helpers
 function tzParts(tz, date){
-    const fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour12:false, year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit' });
+    const fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle:'h23', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit' });
     const parts = fmt.formatToParts(date).reduce((acc, p)=>{ acc[p.type]=p.value; return acc; }, {});
     return { year:+parts.year, month:+parts.month, day:+parts.day, hour:+parts.hour, minute:+parts.minute, second:+parts.second };
 }
@@ -507,10 +524,11 @@ async function postLogin(){
         }
     }
 
-    // Fetch profile to set timezone
+    // Use the viewer’s profile regardless of the selected account.
+    userTimezone = browserTimezone;
     try{
         const pr = await fetch('/api/user/profile', {headers: authHeaders()});
-        if (pr.ok){ const p = await pr.json(); if (p.timezone) userTimezone = p.timezone; }
+        if (pr.ok){ const p = await pr.json(); if (p.timezone) userTimezone = new Intl.DateTimeFormat([], {timeZone:p.timezone}).resolvedOptions().timeZone; }
     }catch{}
 
     // After login, redirect root to user home page, but preserve intentional about page visits
@@ -1042,6 +1060,12 @@ function renderPredictionMarketCard(host, slug, payload){
     `;
 }
 
+// Keep the preview switch outside the chart so live redraws preserve its state.
+const tradeLabelToggle = document.getElementById('show-trade-labels');
+tradeLabelToggle?.addEventListener('change',()=>{
+    document.getElementById('ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
+});
+
 function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, livePrice=true){
     const originalLayout = document.documentElement.dataset.layout === 'original';
     const title = String(active?.market?.question || active?.market?.title || slug || "Today's market").trim();
@@ -1105,42 +1129,24 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         return Math.round(PAD_T + (1 - t) * (H - PAD_T - PAD_B));
     };
 
-    function marketStartMs(){
-        // Align with backend/Yahoo market-day roll:
-        // market date D starts at noon ET on D-1 and runs until noon ET on D.
-        const suppliedOpen = Date.parse(String(active?.open_utc || active?.market?.open_utc || ''));
-        if (Number.isFinite(suppliedOpen)) return suppliedOpen;
-        const activeDate = String(active?.date || '');
-        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(activeDate);
-        const tz = 'America/New_York';
-        if (!m){
-            // Conservative fallback: derive from "now" using the same noon-ET roll.
-            const now = new Date();
-            const p = tzParts(tz, now);
-            let noon = utcMsForWall(tz, p.year, p.month - 1, p.day, 12, 0, 0);
-            if (now.getTime() < noon) noon -= (24 * 60 * 60 * 1000);
-            const prior = new Date(p.year, p.month - 1, p.day - 1);
-            return utcMsForWall(tz, prior.getFullYear(), prior.getMonth(), prior.getDate(), 12, 0, 0);
-        }
-        const year = Number(m[1]);
-        const month = Number(m[2]);
-        const day = Number(m[3]);
-        const startDate = new Date(Date.UTC(year, month - 1, day - 1));
-        return utcMsForWall(tz, startDate.getUTCFullYear(), startDate.getUTCMonth(), startDate.getUTCDate(), 12, 0, 0);
-    }
-
-    function marketCloseLabel(){
-        const match=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(active?.date||''));
-        if (!match) return '12:00 PM ET';
-        const closeMs=utcMsForWall('America/New_York',Number(match[1]),Number(match[2])-1,Number(match[3]),12,0,0);
-        return new Date(closeMs).toLocaleTimeString([], {timeZone:userTimezone||'America/Los_Angeles',hour:'numeric',minute:'2-digit',timeZoneName:'short'});
-    }
+    // Resolve the two noons separately. A market crossing DST can last 23 or 25 hours.
+    const timeZone = userTimezone;
+    const eastern = 'America/New_York';
+    const marketDate = /^(\d{4})-(\d{2})-(\d{2})$/.exec(active?.date || '');
+    const localNow = tzParts(eastern,new Date(nowMs));
+    const [year,month,day] = marketDate ? marketDate.slice(1).map(Number)
+        : [localNow.year,localNow.month,localNow.day + (localNow.hour >= 12 ? 1 : 0)];
+    const suppliedOpen = Date.parse(active?.open_utc || active?.market?.open_utc);
+    const suppliedClose = Date.parse(active?.close_utc || active?.market?.close_utc);
+    const openMs = Number.isFinite(suppliedOpen) ? suppliedOpen : utcMsForWall(eastern,year,month-1,day-1,12);
+    const closeMs = Number.isFinite(suppliedClose) ? suppliedClose : utcMsForWall(eastern,year,month-1,day,12);
+    const footerTime = new Intl.DateTimeFormat([], {timeZone,hour:'numeric',minute:'2-digit',timeZoneName:'short'});
 
     function rangeBounds(){
         // Deliberately end at "now", not the scheduled market close.  The
         // visible range expands through the day while retaining its 9 AM PT
         // (noon ET) market-open anchor.
-        return { startMs: marketStartMs(), endMs: Date.now() };
+        return { startMs: openMs, endMs: Math.min(nowMs,closeMs) };
     }
 
     function pointsForRange(){
@@ -1153,13 +1159,10 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         return { points: window, ...b };
     }
 
-    function labelFor(ts){
-        const d = new Date(ts);
-        const opts = { timeZone: (userTimezone || 'America/Los_Angeles') };
-        return d.toLocaleTimeString([], { ...opts, hour:'numeric' }).replace(':00','');
-    }
+    const axisTime = new Intl.DateTimeFormat([], {timeZone,hour:'numeric',minute:'2-digit'});
+    function labelFor(ts){ return axisTime.format(ts).replace(':00',''); }
 
-    const hoverFormatter = new Intl.DateTimeFormat([], { timeZone: (userTimezone || 'America/Los_Angeles'), month:'short', day:'numeric', hour:'numeric', minute:'2-digit' });
+    const hoverFormatter = new Intl.DateTimeFormat([], {timeZone,month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'});
     function hoverTime(ts){ return hoverFormatter.format(ts); }
 
     function chartMarkup(data, bounds){
@@ -1191,6 +1194,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
                     ${svgYLabels}
                 </svg>
                 ${m ? `<span class="ym-current-point" aria-hidden="true" style="left:${(lastX/W)*100}%;top:${(lastY/H)*100}%"></span>` : ''}
+                <div class="ym-trades"></div>
                 ${htmlYLabels}
                 <div class="ym-hover-line hidden" id="ym-hover-line"></div>
                 <div class="ym-hover-dot hidden" id="ym-hover-dot"></div>
@@ -1200,7 +1204,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             <div class="ym-xlabels">
                 ${experimentalChart ? ticks.map((tick,i)=>`<span style="left:${tickRatios[i]*100}%">${tick}</span>`).join('') : ticks.map((tick)=>`<span>${tick}</span>`).join('')}
             </div>
-            <div class="ym-market-foot"><span>${active?.market?.historySource === 'local' && normalized.length ? `Partial history since ${new Date(normalized[0].t).toLocaleTimeString([], {timeZone:userTimezone || 'America/Los_Angeles',hour:'numeric',minute:'2-digit',timeZoneName:'short'})}` : active?.market?.historySource === 'polymarket-stale' ? 'History refresh delayed · showing saved observations' : `Daily market · closes ${marketCloseLabel()}`}</span><span class="ym-market-state">${active?.market?.closed ? 'Market closed' : 'Market open'}</span></div>
+            <div class="ym-market-foot"><span>${active?.market?.historySource === 'local' && normalized.length ? `Partial history since ${footerTime.format(normalized[0].t)}` : active?.market?.historySource === 'polymarket-stale' ? 'History refresh delayed · showing saved observations' : `Daily market · closes ${footerTime.format(closeMs)}`}</span><span class="ym-market-state">${active?.market?.closed ? 'Market closed' : 'Market open'}</span></div>
         `;
     }
 
@@ -1237,11 +1241,211 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
 
         const startMs = Number(bounds?.startMs || Date.now() - 3600000);
         const endMs = Math.max(startMs + 1000, Number(bounds?.endMs || Date.now()));
+        const overlay = stage.querySelector('.ym-trades');
+        const sessionDay = new Date(startMs).toISOString().slice(0,10);
+        const xRatio = t => (PAD_L + (t-startMs)/(endMs-startMs)*(W-PAD_L-PAD_R))/W;
+        const markers = new Map();
+        const fillTime = new Intl.DateTimeFormat([],{
+            timeZone,timeZoneName:'short',month:'short',day:'numeric',
+            hour:'numeric',minute:'2-digit',second:'2-digit'
+        });
+        let selected = null;
+        // Always anchor to the displayed UP curve, including fills of DOWN shares.
+        function drawTrades(){
+            if (!stage.isConnected) return;
+            const previous = linkedTradeKey;
+            hideHover();
+            overlay.replaceChildren();
+            markers.clear();
+            const width = stage.clientWidth;
+            if (!width) return;
+            let i = 0;
+            for (const trade of [...currentActivityTrades].reverse()){
+                const t = Date.parse(trade.ts);
+                if (!Number.isFinite(t) || t < startMs || t > endMs || t >= closeMs) continue;
+                const match = /^(BUY|SELL)_(UP|DOWN)$/i.exec(trade.event);
+                if (!match) continue;
+                const side = match[2].toUpperCase();
+                const token = side === 'UP' ? active.up_id : active.down_id;
+                if (token && trade.token_id && String(token) !== String(trade.token_id)) continue;
+                if (trade.market_slug && trade.market_slug !== slug) continue;
+                if (trade.session_anchor && trade.session_anchor !== sessionDay) continue;
+                while (i+1 < data.length && data[i+1].t <= t) i++;
+                const a = data[i], b = data[i+1] || a;
+                const fraction = b.t === a.t ? 0 : Math.max(0,(t-a.t)/(b.t-a.t));
+                const y = (toY(a.up) + fraction * (toY(b.up)-toY(a.up)))/H;
+                const x = xRatio(t);
+                const display = tradeDisplay(trade);
+                const pin = document.createElement('span');
+                pin.className = 'ym-fill ' + display.action;
+                pin.style.left = x*100 + '%';
+                pin.style.top = y*100 + '%';
+                overlay.append(pin);
+                markers.set(trade.key,{trade,display,x,y,pin,side});
+            }
+            positionLabels([...markers.values()],width,stage.clientHeight);
+            if (markers.has(previous)) showTrade(markers.get(previous),false);
+        }
+        // Spread only the labels. A leader connects each label to its true
+        // execution time, even if several fills landed on the same pixel.
+        function positionLabels(items,width,height){
+            if (!items.length) return;
+            const available = Math.max(1,width - 35);
+            const labels = tradeLabelToggle?.checked ?? true;
+            // In dots-only mode give overlapping trades small adjacent scrub
+            // targets without leaving the full label hit areas on the plot.
+            const slot = Math.min(labels ? 52 : 14,available/items.length);
+            const packs = [];
+            let cluster;
+            for (const item of items){
+                const px = item.x*width;
+                // Only count overlapping pins together. An unrelated label
+                // nudged aside by a cluster is still an independent trade.
+                if (!cluster || px-cluster.start > 12) cluster = {start:px,count:0};
+                item.cluster = cluster;
+                item.index = cluster.count++;
+
+                const pack = {items:[item],sum:px};
+                for (;;) {
+                    const count = pack.items.length;
+                    const span = count === 1 && slot >= 48 ? 82 : slot*count;
+                    pack.left = Math.max(0,Math.min(available-span,pack.sum/count-span/2));
+                    pack.right = pack.left+span;
+                    const last = packs.at(-1);
+                    if (!last || last.right <= pack.left) break;
+                    packs.pop();
+                    pack.sum += last.sum;
+                    pack.items.unshift(...last.items);
+                }
+                packs.push(pack);
+            }
+            for (const pack of packs){
+                const count = pack.items.length;
+                const step = (pack.right-pack.left)/count;
+                if (!labels){
+                    pack.items.forEach((item,i)=>{
+                        item.cx = pack.left + (i+.5)*step;
+                        item.cy = item.y*height;
+                        item.step = step;
+                        bindTradeFocus(item.pin,item);
+                    });
+                    continue;
+                }
+                let high = Math.min(...pack.items.map(m=>m.y))*height;
+                let low = Math.max(...pack.items.map(m=>m.y))*height;
+                for (const point of data){
+                    const px = xRatio(point.t)*width;
+                    if (px < pack.left || px > pack.right) continue;
+                    const py = toY(point.up)/H*height;
+                    high = Math.min(high,py);
+                    low = Math.max(low,py);
+                }
+                const offset = count > 1 ? 42 : 26;
+                const below = high < offset+14 && height-low > high;
+                const cy = Math.max(13,Math.min(height-13,below ? low+offset : high-offset));
+                pack.items.forEach((item,i)=>{
+                    const {display,side,x,y} = item;
+                    const cx = pack.left + (i+.5)*step;
+                    const verb = display.action === 'buy' ? 'Buy' : 'Sell';
+                    const arrow = side === 'UP' ? '↑' : '↓';
+                    const label = step >= 80 ? display.label : step >= 45 ? verb+' '+arrow : step >= 30 ? verb[0]+arrow : step >= 18 ? arrow : '';
+                    const tag = tradeText('ym-fill-label '+display.action,label);
+                    bindTradeFocus(tag,item);
+                    tag.style.left = cx+'px';
+                    tag.style.top = cy+'px';
+                    if (step >= 80) tag.classList.add('full');
+                    else tag.style.width = Math.max(1,step-(step < 18 ? 1 : 6))+'px';
+                    const leader = document.createElement('span');
+                    leader.className = 'ym-leader '+display.action;
+                    const dx = cx - x*width, dy = cy - y*height;
+                    leader.style.left = x*width+'px';
+                    leader.style.top = y*height+'px';
+                    leader.style.width = Math.hypot(dx,dy)+'px';
+                    leader.style.transform = 'rotate('+Math.atan2(dy,dx)+'rad)';
+                    overlay.append(leader,tag);
+                    Object.assign(item,{cx,cy,tag,leader,step,below});
+                });
+            }
+        }
+        function bindTradeFocus(target,item){
+            const {display,trade} = item;
+            target.tabIndex = 0;
+            target.setAttribute('role','img');
+            target.setAttribute('aria-label',[display.label,fillTime.format(new Date(trade.ts)),display.quantity,display.amount].join(', '));
+            target.addEventListener('focus',()=>showTrade(item));
+            target.addEventListener('blur',hideHover);
+        }
+        function clearTrade(){
+            selected?.pin.classList.remove('linked');
+            selected?.tag?.classList.remove('linked');
+            selected?.leader?.classList.remove('linked');
+            selected = null;
+            linkActivity(null);
+        }
+        function showTrade(item,reveal=true){
+            if (item === selected) return;
+            clearTrade();
+            selected = item;
+            const {trade,display,pin,tag,leader,index,cluster,cx,cy,y,below} = item;
+            pin.classList.add('linked');
+            linkActivity(trade.key,reveal);
+            line.classList.add('hidden');
+            dot.classList.add('hidden');
+            if (!tag){
+                tip.classList.add('hidden');
+                return;
+            }
+            tag.classList.add('linked');
+            leader.classList.add('linked');
+            const time = (trade.time_source === 'recorded' ? 'Recorded ' : '') + fillTime.format(new Date(trade.ts));
+            tip.replaceChildren(tradeText('fill-action ' + display.action,display.label),
+                tradeText('fill-position',cluster.count > 1 ? (index+1) + ' of ' + cluster.count : ''),
+                tradeText('fill-time',time),
+                tradeText('fill-quantity',display.quantity),tradeText('fill-total',display.amount));
+            if (currentActivityAccount === '*' && trade.account) tip.append(tradeText('fill-owner',trade.account));
+            tip.classList.add('ym-fill-details');
+            tip.classList.remove('hidden');
+            const half = tip.offsetWidth/2 + 4;
+            const w = stage.clientWidth, h = stage.clientHeight, height = tip.offsetHeight;
+            tip.style.left = Math.max(half,Math.min(w-half,cx)) + 'px';
+            const aboveY = Math.min(cy-18,y*h-14) - height;
+            const belowY = Math.max(cy+18,y*h+14);
+            const top = (below && aboveY >= 4) || belowY + height > h-4 ? aboveY : belowY;
+            tip.style.top = Math.max(4,Math.min(h-height-4,top)) + 'px';
+            tip.style.bottom = 'auto';
+        }
+        function hitTrade(cursor,py,rect){
+            // Adjacent hover zones meet halfway between labels. Handle touch
+            // coordinates directly because a captured pointer keeps its target.
+            let lane = null, nearest = null, distance = 9;
+            let connector = null, bestSquared = 7*7;
+            for (const item of markers.values()){
+                const dx = Math.abs(cursor-item.cx);
+                const pinX = item.x*rect.width, pinY = item.y*rect.height;
+                if (item.leader){
+                    // Pick the nearest segment where several slanted leaders converge.
+                    const vx = item.cx-pinX, vy = item.cy-pinY;
+                    const t = Math.max(0,Math.min(1,((cursor-pinX)*vx+(py-pinY)*vy)/(vx*vx+vy*vy || 1)));
+                    const squared = (cursor-pinX-t*vx)**2 + (py-pinY-t*vy)**2;
+                    if (squared < bestSquared){connector = item; bestSquared = squared;}
+                }
+                if (dx <= item.step/2){
+                    if (Math.abs(py-item.cy) <= (item.tag ? 12 : 18)) return item;
+                    if (item.cluster.count > 1 && py >= Math.min(item.cy,pinY)-18 && py <= Math.max(item.cy,pinY)+18) lane = item;
+                }
+                const d = Math.abs(cursor-item.x*rect.width);
+                if (d < distance){nearest = item; distance = d;}
+            }
+            if (connector && (!lane || distance > 5 || Math.abs(py-lane.y*rect.height) > 6)) return connector;
+            if (nearest?.cluster.count === 1 && Math.abs(py-nearest.y*rect.height) < 12) return nearest;
+            return lane || nearest;
+        }
         let pointerFrame = 0;
         let pendingPointer = null;
         let activePointerType = 'mouse';
         let touchHoverTimer = 0;
         const hideHover = ()=>{
+            if (stage.isConnected) clearTrade();
             if (pointerFrame) cancelAnimationFrame(pointerFrame);
             pointerFrame = 0;
             pendingPointer = null;
@@ -1257,6 +1461,12 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             const {clientX,clientY}=pendingPointer;
             const rect = stage.getBoundingClientRect();
             if (!rect.width || !rect.height) return;
+            const cursor = clientX-rect.left;
+            const hit = hitTrade(cursor,clientY-rect.top,rect);
+            if (hit) return showTrade(hit);
+            if (selected) clearTrade();
+            tip.classList.remove('ym-fill-details');
+            tip.style.bottom = 'auto';
             const plotLeft = (PAD_L / W) * rect.width;
             const plotRight = ((W - PAD_R) / W) * rect.width;
             const x = Math.max(plotLeft, Math.min(plotRight, clientX - rect.left));
@@ -1274,8 +1484,9 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             line.style.left = `${px}px`;
             dot.style.left = `${px}px`;
             dot.style.top = `${py}px`;
+            const halfWidth = Math.min(116,rect.width/2);
             tip.textContent = `${stamp}  ${upValue.toFixed(2)}%`;
-            tip.style.left = `${Math.max(92,Math.min(rect.width-92,px))}px`;
+            tip.style.left = `${Math.max(halfWidth,Math.min(rect.width-halfWidth,px))}px`;
             tip.style.transform = 'translateX(-50%)';
             tip.style.top = `8px`;
 
@@ -1290,14 +1501,25 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             pendingPointer={clientX:evt.clientX,clientY:evt.clientY};
             if(!pointerFrame) pointerFrame=requestAnimationFrame(drawHover);
         };
+        stage.addEventListener('tradeschange', drawTrades);
+        new ResizeObserver(drawTrades).observe(stage);
+        stage.addEventListener('activityfocus',event=>{
+            if (touchHoverTimer) clearTimeout(touchHoverTimer);
+            const item = markers.get(event.detail);
+            if (item) showTrade(item,false);
+            else hideHover();
+        });
+        stage.addEventListener('pointerdown',queueHover,{passive:true});
         stage.addEventListener('pointermove', queueHover, {passive:true});
         stage.addEventListener('pointerenter', queueHover, {passive:true});
-        stage.addEventListener('mouseleave', hideHover);
+        stage.addEventListener('pointerup', ()=>{
+            if (activePointerType === 'touch') touchHoverTimer = setTimeout(hideHover, 3000);
+        });
         stage.addEventListener('pointerleave', ()=>{
             if (activePointerType === 'touch') {
                 // Mobile browsers can leave the graph's hit area briefly while
                 // a finger is scrubbing or the page is handing off a scroll.
-                touchHoverTimer = setTimeout(hideHover, 650);
+                if (!touchHoverTimer) touchHoverTimer = setTimeout(hideHover, 650);
                 return;
             }
             hideHover();
@@ -1624,6 +1846,7 @@ async function updatePolymarketEmbed(opts = {}) {
 
 // User page
 async function loadUserData(opts = {}){
+    startActivityAutoRefresh();
     const preserve = opts.preserve === true && userStatsHasData;
     // Set loading state to prevent layout shifts
     const userPage = document.getElementById('page-user');
@@ -1925,18 +2148,117 @@ function mapEvent(ev){
     if (e.includes('LOSE') || e.includes('LOSS')) return 'lose';
     return e.replaceAll('_',' ').toLowerCase();
 }
-function fmtShortTime(ts){
-    try{
-        const d = new Date(ts);
-        if (isNaN(d.getTime())) return String(ts||'');
-        const now = new Date();
-        const sameDay = d.getFullYear()===now.getFullYear() && d.getMonth()===now.getMonth() && d.getDate()===now.getDate();
-        const opts = sameDay? {hour:'numeric', minute:'2-digit'} : {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'};
-        return new Intl.DateTimeFormat(undefined, opts).format(d);
-    }catch{ return String(ts||''); }
+const activityRows = new Map();
+let linkedTradeKey = null;
+const shareFormat = new Intl.NumberFormat(undefined,{maximumFractionDigits:8});
+const priceFormat = new Intl.NumberFormat(undefined,{maximumFractionDigits:5});
+const cashFormat = new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'});
+
+function tradeDisplay(trade){
+    const match = /^(BUY|SELL)_(UP|DOWN)$/i.exec(trade.event);
+    const action = match ? match[1].toLowerCase() : '';
+    const label = match ? (action === 'buy' ? 'Buy ' : 'Sell ') + match[2].toUpperCase() : mapEvent(trade.event);
+    const size = Number(trade.size);
+    const price = Number(trade.price);
+    const cash = toFiniteNumber(trade.notional) ?? (size * price);
+    const quantity = Number.isFinite(size) && Number.isFinite(price)
+        ? shareFormat.format(size) + (size === 1 ? ' share × ' : ' shares × ') + priceFormat.format(price*100) + '¢'
+        : '';
+    return {action,label,quantity,amount:Number.isFinite(cash) ? cashFormat.format(cash) : '—'};
 }
+
+function tradeText(className,text){
+    const span = document.createElement('span');
+    span.className = className;
+    span.textContent = text;
+    return span;
+}
+
+function linkActivity(key, reveal=false){
+    if (key === linkedTradeKey) return;
+    activityRows.get(linkedTradeKey)?.classList.remove('linked');
+    linkedTradeKey = key;
+    const row = activityRows.get(key);
+    if (!row) return;
+    row.classList.add('linked');
+    if (!reveal || !row.classList.contains('activity-row')) return;
+    const wrap = document.getElementById('trades-wrap');
+    const box = wrap.getBoundingClientRect();
+    const bounds = row.getBoundingClientRect();
+    if (bounds.top < box.top || bounds.bottom > box.bottom) {
+        wrap.scrollTop += bounds.top - box.top - (box.height - bounds.height)/2;
+    }
+}
+
+function renderActivity(body, trades){
+    const timeZone = userTimezone || 'America/Los_Angeles';
+    const day = new Intl.DateTimeFormat(undefined,{timeZone,month:'short',day:'numeric',year:'numeric'});
+    const clock = new Intl.DateTimeFormat(undefined,{timeZone,hour:'numeric',minute:'2-digit',second:'2-digit'});
+    const dated = new Intl.DateTimeFormat(undefined,{timeZone,month:'short',day:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit'});
+    const today = day.format(new Date());
+    const compact = body.classList.contains('activity-list');
+    const fragment = document.createDocumentFragment();
+    for (const trade of trades){
+        const date = new Date(trade.ts);
+        const time = !Number.isFinite(date.getTime()) ? 'Time unknown' :
+            (day.format(date) === today ? clock : dated).format(date);
+        const row = document.createElement(compact ? 'li' : 'tr');
+        activityRows.set(trade.key,row);
+        row.dataset.tradeKey = trade.key;
+        if (compact){
+            const {action,label,amount,quantity} = tradeDisplay(trade);
+            row.className = 'activity-row ' + action;
+            row.tabIndex = 0;
+            row.append(tradeText('action',label),tradeText('amount',amount),
+                tradeText('time',time),tradeText('quantity',quantity));
+            if (currentActivityAccount === '*' && trade.account) row.append(tradeText('owner',trade.account));
+        } else {
+            const event = mapEvent(trade.event);
+            const cells = [time,event,(Number(trade.size)||0).toFixed(4),
+                (Number(trade.price)||0).toFixed(trade.dry_run ? 3 : 2),
+                (Number(trade.size||0)*Number(trade.price||0)).toFixed(2)];
+            cells.forEach((value,i)=>{
+                const cell = document.createElement('td');
+                if (i === 1) cell.append(tradeText('trade-event trade-event-' + event.replaceAll(' ','-'),value));
+                else cell.textContent = value;
+                row.append(cell);
+            });
+        }
+        fragment.append(row);
+    }
+    body.replaceChildren(fragment);
+}
+
+function pointFromActivity(key){
+    document.getElementById('ym-graph-stage')?.dispatchEvent(new CustomEvent('activityfocus',{detail:key}));
+}
+const activityList = document.querySelector('.activity-list');
+activityList?.addEventListener('pointerover',event=>{
+    const row = event.target.closest('.activity-row');
+    if (row && !row.contains(event.relatedTarget)) pointFromActivity(row.dataset.tradeKey);
+});
+activityList?.addEventListener('pointerleave',()=>pointFromActivity(null));
+activityList?.addEventListener('focusin',event=>pointFromActivity(event.target.dataset.tradeKey));
+activityList?.addEventListener('focusout',()=>pointFromActivity(null));
+document.addEventListener('keydown',event=>{
+    if (event.key === 'Escape') pointFromActivity(null);
+});
+
 async function loadTrades(name){
     const requestId = ++tradesRequestId;
+    if (name !== currentActivityAccount) {
+        currentActivityAccount = name;
+        currentActivitySignature = '';
+        currentActivityTrades = [];
+        linkActivity(null);
+        activityRows.clear();
+        document.getElementById('trades-body')?.replaceChildren();
+        document.getElementById('ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
+        document.getElementById('trades-wrap')?.classList.add('hidden');
+        document.getElementById('user-empty')?.classList.add('hidden');
+        const count = document.getElementById('trade-count');
+        if (count) count.textContent = 'Loading activity';
+    }
     let js;
     try {
         const response = name === '*' && isAdmin
@@ -1947,56 +2269,59 @@ async function loadTrades(name){
     } catch (error) {
         if (requestId !== tradesRequestId) return;
         const count = document.getElementById('trade-count');
-        if (count) count.textContent = 'Activity unavailable';
-        const wrap = document.getElementById('trades-wrap');
-        if (wrap) wrap.classList.add('hidden');
-        const empty = document.getElementById('user-empty');
-        if (empty) {
-            empty.classList.remove('hidden');
-            empty.querySelector('.empty-title').textContent = 'Activity unavailable';
-            empty.querySelector('.empty-desc').textContent = 'Your activity could not be loaded. Please try again.';
+        if (currentActivityAccount === name && currentActivitySignature) {
+            if (count) count.title = 'Activity refresh delayed; showing the last loaded trades.';
+        } else {
+            currentActivityAccount=name;
+            currentActivityTrades=[];
+            currentActivitySignature='';
+            if (count) count.textContent = 'Activity unavailable';
+            document.getElementById('trades-wrap')?.classList.add('hidden');
+            const empty=document.getElementById('user-empty');
+            if (empty) {
+                empty.classList.remove('hidden');
+                empty.querySelector('.empty-title').textContent='Activity unavailable';
+                empty.querySelector('.empty-desc').textContent='Your activity could not be loaded. Please try again.';
+            }
         }
         return;
     }
     if (requestId !== tradesRequestId) return;
     const count = document.getElementById('trade-count');
     const body = $('#trades-body');
-    body.innerHTML = '';
     const wrap = document.getElementById('trades-wrap');
     const empty = document.getElementById('user-empty');
     const arr = Array.isArray(js.trades) ? js.trades : [];
-    if (count) count.textContent = `${arr.length} confirmed ${arr.length === 1 ? 'trade' : 'trades'}`;
-    const emptyTitle = empty?.querySelector('.empty-title');
-    const emptyDesc = empty?.querySelector('.empty-desc');
-    if (emptyTitle) emptyTitle.textContent = 'No trades to show yet';
-    if (emptyDesc) emptyDesc.textContent = 'When the bot makes trades, they will appear here. Check back soon.';
     arr.sort((a,b)=>{
         const ta = new Date(a.ts||0).getTime();
         const tb = new Date(b.ts||0).getTime();
         return tb - ta;
     });
-    if (!arr.length){
-        if (wrap) wrap.classList.add('hidden');
-        if (empty) empty.classList.remove('hidden');
-        return;
+    const occurrences = new Map();
+    for (const trade of arr){
+        const identity = JSON.stringify([trade.account,trade.execution_event_id ||
+            [trade.market_slug,trade.token_id,trade.ts,trade.event,trade.order_id,trade.size,trade.price]]);
+        const occurrence = occurrences.get(identity) || 0;
+        occurrences.set(identity,occurrence+1);
+        trade.key = identity + ':' + occurrence;
     }
-    if (empty) empty.classList.add('hidden');
-    if (wrap) wrap.classList.remove('hidden');
-    for (const r of arr){
-        const tr = document.createElement('tr');
-        const tdTime = document.createElement('td'); tdTime.textContent = fmtShortTime(r.ts);
-        const eventLabel = mapEvent(r.event);
-        const tdEv = document.createElement('td');
-        const eventPill = document.createElement('span');
-        eventPill.className = `trade-event trade-event-${eventLabel.replace(/\s+/g, '-')}`;
-        eventPill.textContent = eventLabel;
-        tdEv.appendChild(eventPill);
-        const tdSz = document.createElement('td'); tdSz.textContent = (Number(r.size)||0).toFixed(4);
-        const tdPx = document.createElement('td'); tdPx.textContent = (Number(r.price)||0).toFixed(2);
-        const tdUsd = document.createElement('td'); tdUsd.textContent = (Number(r.size||0)*Number(r.price||0)).toFixed(2);
-        tr.append(tdTime, tdEv, tdSz, tdPx, tdUsd);
-        body.appendChild(tr);
-    }
+    const signature = userTimezone + JSON.stringify(arr.map(r=>[r.key,r.ts,r.event,r.size,r.price,r.notional,r.token_id,r.market_slug,r.session_anchor,r.time_source,r.dry_run]));
+    count?.removeAttribute('title');
+    if (signature === currentActivitySignature) return;
+    currentActivityTrades = arr;
+    currentActivitySignature = signature;
+    if (count) count.textContent = arr.length + (arr.length === 1 ? ' trade' : ' trades');
+    const emptyTitle = empty?.querySelector('.empty-title');
+    const emptyDesc = empty?.querySelector('.empty-desc');
+    if (emptyTitle) emptyTitle.textContent = 'No trades to show yet';
+    if (emptyDesc) emptyDesc.textContent = 'When the bot makes trades, they will appear here. Check back soon.';
+    const scroll = activityRows.size ? wrap.scrollTop : 0;
+    activityRows.clear();
+    renderActivity(body,arr);
+    wrap.classList.toggle('hidden',!arr.length);
+    empty?.classList.toggle('hidden',!!arr.length);
+    wrap.scrollTop = scroll;
+    document.getElementById('ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
 }
 function ensureUserChart(){
     if (userChart) return userChart;
@@ -2113,21 +2438,9 @@ const US_TZ_ABBR_TO_IANA = {
     'CST': 'America/Chicago',
     'EST': 'America/New_York'
 };
-function isDstNow(tz){
-    const now = new Date();
-    const offNow = tzOffsetMs(tz, now);
-    const offJan = tzOffsetMs(tz, new Date(Date.UTC(now.getUTCFullYear(),0,1)));
-    const offJul = tzOffsetMs(tz, new Date(Date.UTC(now.getUTCFullYear(),6,1)));
-    const dstOff = Math.min(offJan, offJul); // more negative offset is DST in US
-    return offNow === dstOff;
-}
-function currentAbbrForIana(tz){
-    if (!tz) return 'PST';
-    if (tz.includes('Los_Angeles')) return isDstNow(tz)? 'PDT':'PST';
-    if (tz.includes('Denver'))      return isDstNow(tz)? 'MDT':'MST';
-    if (tz.includes('Chicago'))     return isDstNow(tz)? 'CDT':'CST';
-    if (tz.includes('New_York'))    return isDstNow(tz)? 'EDT':'EST';
-    return 'PST';
+function zoneAbbreviation(timeZone){
+    return new Intl.DateTimeFormat('en-US',{timeZone,timeZoneName:'short'})
+        .formatToParts(new Date()).find(part=>part.type === 'timeZoneName').value;
 }
 function bindListboxKeyboard(button, menu, closeMenu){
     if (!button || !menu || button.dataset.keyboardBound === '1') return;
@@ -2157,20 +2470,25 @@ function bindListboxKeyboard(button, menu, closeMenu){
     });
 }
 
+const newProfileLayout = document.documentElement.dataset.layout === 'experimental';
+
 function populateTimezones(){
     const sel = $('#pf-timezone'); if (!sel) return;
     const menu = $('#pf-timezone-menu');
     sel.innerHTML = '';
     if (menu) menu.innerHTML = '';
-    ['PST','MST','CST','EST'].forEach(ab=>{
-        const opt=document.createElement('option'); opt.value=ab; opt.textContent=ab; sel.appendChild(opt);
+    const names = { PST:'Pacific', MST:'Mountain', CST:'Central', EST:'Eastern' };
+    Object.keys(US_TZ_ABBR_TO_IANA).forEach(ab=>{
+        const short = zoneAbbreviation(US_TZ_ABBR_TO_IANA[ab]);
+        const name = newProfileLayout ? names[ab] + ' time (' + short + ')' : short;
+        const opt=document.createElement('option'); opt.value=ab; opt.textContent=name; sel.appendChild(opt);
         if (menu){
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'tz-option';
             btn.dataset.value = ab;
             btn.setAttribute('role', 'option');
-            btn.textContent = ab;
+            btn.textContent = name;
             btn.addEventListener('click', ()=>{
                 setTimezoneUIValue(ab);
                 closeTimezoneMenu();
@@ -2183,9 +2501,12 @@ function populateTimezones(){
 function setTimezoneUIValue(value){
     const val = String(value || 'PST');
     const sel = $('#pf-timezone');
-    if (sel) sel.value = val;
+    if (sel && sel.value !== val){
+        sel.value = val;
+        sel.dispatchEvent(new Event('change',{bubbles:true}));
+    }
     const label = $('#pf-timezone-btn-label');
-    if (label) label.textContent = val;
+    if (label) label.textContent = sel?.selectedOptions[0]?.textContent || val;
     $$('#pf-timezone-menu .tz-option').forEach((el)=>{
         el.classList.toggle('active', el.dataset.value === val);
         el.setAttribute('aria-selected', el.dataset.value === val ? 'true' : 'false');
@@ -2230,19 +2551,20 @@ populateTimezones();
 initTimezoneMenu();
 setTimezoneUIValue('PST');
 
+function setProfileUsername(name){
+    $('#pf-username-view').textContent = name;
+    const initial = $('#pf-initial');
+    if (initial) initial.textContent = Array.from(name.trim())[0]?.toUpperCase() || '–';
+}
+
 async function loadProfile(){
     const r = await fetch('/api/user/profile', {headers: authHeaders()});
     if (!r.ok) return;
     const js = await r.json();
     const uname = js.username || '';
-    $('#pf-username-view').textContent = uname;
-    const abbr = currentAbbrForIana(js.timezone || userTimezone);
-    const base = (abbr||'').replace('DT','ST');
-    const sel = document.getElementById('pf-timezone');
-    if (sel){
-        const nextTz = ['PST','MST','CST','EST'].includes(base) ? base : 'PST';
-        setTimezoneUIValue(nextTz);
-    }
+    setProfileUsername(uname);
+    const base = Object.keys(US_TZ_ABBR_TO_IANA).find(key=>US_TZ_ABBR_TO_IANA[key] === (js.timezone || userTimezone));
+    setTimezoneUIValue(base || 'PST');
     await loadMyTradingAccount();
     await loadProfileDeleteButton();
 }
@@ -2689,7 +3011,7 @@ function updateProfileAuthModeUi(acct = myTradingAccount){
     const feeBtn = $('#pf-tr-generate-fee');
     const hasKey = !!acct?.has_private_key;
     if (pkWrap) pkWrap.classList.toggle('hidden', !privateMode || hasKey);
-    if (pkActions) pkActions.classList.toggle('hidden', !privateMode);
+    if (pkActions) pkActions.classList.toggle('hidden', !privateMode || (newProfileLayout && !hasKey));
     if (trBtn) trBtn.disabled = privateMode;
     if (feeBtn) feeBtn.disabled = privateMode;
     const ind = $('#pf-tr-private-key-indicator');
@@ -2699,6 +3021,7 @@ function updateProfileAuthModeUi(acct = myTradingAccount){
     }
     const clearBtn = $('#pf-tr-clear-private-key');
     if (clearBtn) clearBtn.disabled = !hasKey;
+    renderProfileTradingMeta(acct);
 }
 
 function updateProfileTradingToggleUi(){
@@ -2716,7 +3039,7 @@ function setReadonlyAddressField(id, value){
     if (!el) return;
     const v = String(value || '').trim();
     el.dataset.value = v;
-    const preview = /^0x[a-f\d]{40}$/i.test(v) ? `0x...${v.slice(-4)}` : (v || 'Not set');
+    const preview = /^0x[a-f\d]{40}$/i.test(v) ? `0x...${v.slice(-4)}` : (v ? 'Address unavailable' : 'Not set');
     el.textContent = preview;
     el.title = '';
     el.setAttribute('aria-label', v ? `Wallet address ${preview}` : 'Wallet not connected');
@@ -2737,7 +3060,31 @@ async function persistProfileFunderIfPresent(extraBody = {}){
     return { ok: true };
 }
 
+function renderProfileSessionKeys(acct){
+    const privateMode = profileAuthModeValue() === 'private_key';
+    $('#pf-tr-meta').textContent = !acct ? 'Save your settings to create a trading account.'
+        : privateMode ? 'To set up these keys, select Session keys as your signing method.'
+        : 'Manage the keys used to sign orders and pay fees.';
+    for (const type of ['trading', 'fee']){
+        const present = !!acct?.['has_' + type + '_session_key'];
+        const expired = present && acct[type + '_key_expired'];
+        const optional = type === 'fee' && acct?.requires_fee_key === false;
+        const indicator = $('#pf-tr-' + type + '-indicator');
+        indicator.textContent = expired ? 'Expired' : present ? 'Configured' : optional ? 'Not required' : 'Not set';
+        indicator.className = 'key-indicator' + (expired ? ' expired' : present ? ' ok' : '');
+        const expiry = acct?.[type + '_session_expires_at'];
+        const date = new Date(expiry);
+        $('#pf-tr-' + type + '-expiry').textContent = present && expiry && !Number.isNaN(date.getTime())
+            ? (expired ? '' : 'Expires ') + date.toLocaleString('en-US', {
+                timeZone: userTimezone, month:'short', day:'numeric', year:'numeric',
+                hour:'numeric', minute:'2-digit', timeZoneName:'short'
+            }) : '';
+        $('#pf-tr-clear-' + type).disabled = !present;
+    }
+}
+
 function renderProfileTradingMeta(acct){
+    if (newProfileLayout) return renderProfileSessionKeys(acct);
     const meta = $('#pf-tr-meta');
     const trInd = $('#pf-tr-trading-indicator');
     const feeInd = $('#pf-tr-fee-indicator');
@@ -2789,8 +3136,8 @@ async function loadMyTradingAccount(){
     const requiresFeeKey = !!(acct?.requires_fee_key ?? true);
     const pfEnabled = $('#pf-tr-enabled');
     if (pfEnabled){
-        pfEnabled.checked = userEnabled;
         pfEnabled.disabled = !adminEnabled && !isAdmin;
+        pfEnabled.checked = userEnabled && !(newProfileLayout && pfEnabled.disabled);
         pfEnabled.setAttribute('aria-describedby', 'pf-tr-enabled-label');
         pfEnabled.title = pfEnabled.disabled ? 'Waiting for an administrator to approve this account' : '';
         updateProfileTradingToggleUi();
@@ -2810,7 +3157,7 @@ async function loadMyTradingAccount(){
     }
     setReadonlyAddressField('#pf-tr-funder', acct?.wallet_owner || '');
     setReadonlyAddressField('#pf-tr-safe', acct?.safe_address || '');
-    renderProfileTradingMeta(acct);
+    setProfileClean();
     updateProfileAuthModeUi(acct);
 }
 
@@ -3224,7 +3571,7 @@ $('#uname-submit')?.addEventListener('click', async (e)=>{
     const js = await r.json().catch(()=>({}));
     if (r.ok){
         $('#user-menu-name').textContent = new_username;
-        $('#pf-username-view').textContent = new_username;
+        setProfileUsername(new_username);
         setUnameHint('', '');
         setTimeout(()=>{ try{ dlgU.close(); }catch(_){} }, 200);
     } else {
@@ -3233,81 +3580,97 @@ $('#uname-submit')?.addEventListener('click', async (e)=>{
         setUnameSubmitDisabled(true);
     }
 });
-// Handle profile form submit (Save Settings)
-$('#pf-settings-form')?.addEventListener('submit', async (ev)=>{
-    ev.preventDefault();
-    const abbr = ($('#pf-timezone').value || currentAbbrForIana(userTimezone));
-    const timezone = US_TZ_ABBR_TO_IANA[abbr] || userTimezone;
-    const body = {timezone};
-    const resp = await fetch('/api/user/profile', {method:'POST', headers:{'Content-Type':'application/json', ...authHeaders()}, body: JSON.stringify(body)});
-    userTimezone = timezone;
-    if (resp.ok){ showToast('Settings saved', 'success'); }
-    else {
-        const err = await resp.json().catch(()=>({}));
-        showToast(err.detail || 'Failed to save settings', 'error', 3200);
-    }
-});
-
-$('#pf-tr-save-settings')?.addEventListener('click', async ()=>{
-    const authMode = profileAuthModeValue();
-    const privateKeyInput = ($('#pf-tr-private-key')?.value || '').trim();
-    const body = {
-        // Profile toggle controls user-level enable only.
+// Persistent Profile save bar and leave guards.
+let profileSavedSnapshot = '';
+let profileSaveBusy = false;
+const profileUnsavedBar = $('#profile-unsaved-bar');
+function profileDraft(){
+    return JSON.stringify({
+        timezone: $('#pf-timezone')?.value || '',
         enabled: !!$('#pf-tr-enabled')?.checked,
-        auth_mode: authMode,
-    };
-    const funder = profileFunderValue();
-    const walletOwner = profileWalletOwnerValue();
-    const safeAddress = profileSafeValue();
-    if (authMode === 'private_key' && privateKeyInput){
-        body.private_key = privateKeyInput;
-    }
-    if (authMode === 'private_key'){
-        if (walletOwner) body.wallet_owner = walletOwner;
-    } else if (funder){
-        body.funder = funder;
-    } else if (!walletOwner && !safeAddress) {
-        body.clear_funder = true;
-    }
-    if (walletOwner) body.wallet_owner = walletOwner;
-    if (authMode !== 'private_key' && safeAddress) body.safe_address = safeAddress;
-    if (body.enabled) {
-        if (!myTradingAccount?.admin_enabled){
-            showToast('This account must be enabled first on the Admin page', 'error', 3200);
-            return;
-        }
-        if (authMode === 'private_key'){
-            if (!privateKeyInput && !myTradingAccount?.has_private_key){
-                showToast('Wallet private key is required before enabling trading', 'error', 3200);
-                return;
-            }
-        } else {
-        const hasTrading = !!(myTradingAccount?.has_trading_session_key);
-        const needsFee = !!(myTradingAccount?.requires_fee_key ?? true);
-        const hasFee = !!(myTradingAccount?.has_fee_session_key);
-        if (needsFee && !hasTrading && !hasFee){
-            showToast('Trading and fee session keys are required before enabling trading', 'error', 3200);
-            return;
-        }
-        if (!hasTrading){
-            showToast('Trading session key is required before enabling trading', 'error', 3200);
-            return;
-        }
-        if (needsFee && !hasFee){
-            showToast('Fee session key is required before enabling trading', 'error', 3200);
-            return;
-        }
-        }
-    }
-    const r = await updateMyTradingAccountRequest(body);
-    const js = await r.json().catch(()=>({}));
-    if (!r.ok){ showToast(js.detail || 'Failed to save trading settings', 'error', 3200); return; }
-    showToast('Trading settings saved', 'success');
-    await loadMyTradingAccount();
+        authMode: profileAuthModeValue(),
+        privateKey: ($('#pf-tr-private-key')?.value || '').trim(),
+        funder: profileWalletOwnerValue(),
+        safe: profileSafeValue(),
+    });
+}
+function refreshProfileDirty(){
+    if (!profileUnsavedBar || !profileSavedSnapshot) return;
+    profileUnsavedBar.classList.toggle('hidden',profileDraft() === profileSavedSnapshot);
+}
+function setProfileClean(){
+    profileSavedSnapshot=profileDraft();
+    refreshProfileDirty();
+}
+for (const selector of ['#pf-timezone','#pf-tr-enabled','#pf-tr-auth-mode','#pf-tr-private-key']){
+    $(selector)?.addEventListener('input',refreshProfileDirty);
+    $(selector)?.addEventListener('change',refreshProfileDirty);
+}
+profileUnsavedBar?.querySelector('#profile-discard-changes')?.addEventListener('click',async()=>{
+    await loadProfile();
 });
+async function saveProfileDraft(){
+    if (profileSaveBusy || !profileUnsavedBar || profileUnsavedBar.classList.contains('hidden')) return true;
+    profileSaveBusy=true;
+    const button=$('#profile-save-changes');
+    if(button) button.disabled=true;
+    try{
+        const timezone=US_TZ_ABBR_TO_IANA[$('#pf-timezone').value]||userTimezone;
+        const profileResponse=await fetch('/api/user/profile',{method:'POST',headers:{'Content-Type':'application/json',...authHeaders()},body:JSON.stringify({timezone})});
+        if(!profileResponse.ok){
+            const error=await profileResponse.json().catch(()=>({}));
+            showToast(error.detail||'Could not save profile settings','error',3500);
+            return false;
+        }
+        userTimezone=timezone;
+        const authMode=profileAuthModeValue();
+        const privateKey=($('#pf-tr-private-key')?.value||'').trim();
+        const body={auth_mode:authMode};
+        // A locked switch shows effective access, not the user's stored preference.
+        const tradingSwitch = $('#pf-tr-enabled');
+        if (tradingSwitch && (!newProfileLayout || !tradingSwitch.disabled)) body.enabled = tradingSwitch.checked;
+        const owner=profileWalletOwnerValue(), safe=profileSafeValue();
+        if(authMode==='private_key'&&privateKey) body.private_key=privateKey;
+        if(owner) body.wallet_owner=owner;
+        if(authMode==='private_key'){if(safe) body.funder=safe;}
+        else if(safe) body.safe_address=safe;
+        else if(!owner) body.clear_funder=true;
+        if(body.enabled){
+            if(!myTradingAccount?.admin_enabled){showToast('This account must be enabled first on the Admin page','error',3500);return false;}
+            if(authMode==='private_key'&& !privateKey && !myTradingAccount?.has_private_key){showToast('Wallet private key is required before enabling trading','error',3500);return false;}
+            if(authMode==='session_key'&&(!myTradingAccount?.has_trading_session_key||((myTradingAccount?.requires_fee_key??true)&&!myTradingAccount?.has_fee_session_key))){showToast('Required session keys are missing or expired','error',3500);return false;}
+        }
+        const response=await updateMyTradingAccountRequest(body);
+        if(!response.ok){const error=await response.json().catch(()=>({}));showToast(error.detail||'Could not save trading settings','error',3500);return false;}
+        await loadMyTradingAccount();
+        setProfileClean();
+        showToast('Profile settings saved','success');
+        return true;
+    }catch(error){showToast(error.message||'Could not save profile settings','error',3500);return false;}
+    finally{profileSaveBusy=false;if(button)button.disabled=false;}
+}
+$('#profile-save-changes')?.addEventListener('click',saveProfileDraft);
+$('#pf-settings-form')?.addEventListener('submit',async event=>{event.preventDefault();await saveProfileDraft();});
 
+function confirmProfileLeave(){
+    if(!profileUnsavedBar||profileUnsavedBar.classList.contains('hidden')) return true;
+    return window.confirm('You have unsaved profile changes. Leave this page and discard them?');
+}
+document.addEventListener('click',event=>{
+    const link=event.target.closest('a[href]');
+    if(!link||!$('#page-profile')?.classList.contains('active')) return;
+    if(!confirmProfileLeave()){event.preventDefault();event.stopImmediatePropagation();return;}
+    setProfileClean();
+},true);
+window.addEventListener('beforeunload',event=>{
+    if(profileUnsavedBar&&!profileUnsavedBar.classList.contains('hidden')){
+        event.preventDefault();
+        event.returnValue='';
+    }
+});
 $('#pf-tr-auth-mode')?.addEventListener('change', ()=>{
     updateProfileAuthModeUi(myTradingAccount);
+    refreshProfileDirty();
 });
 
 $('#pf-tr-enabled')?.addEventListener('change', async ()=>{
@@ -3361,7 +3724,7 @@ $('#pf-tr-connect-wallet')?.addEventListener('click', async ()=>{
 $('#pf-tr-clear-funder')?.addEventListener('click', async ()=>{
     setReadonlyAddressField('#pf-tr-funder', '');
     setReadonlyAddressField('#pf-tr-safe', '');
-    showToast('Addresses cleared locally. Click Save Trading Settings to apply.', 'warning', 2600);
+    refreshProfileDirty();
 });
 
 $('#pf-tr-clear-private-key')?.addEventListener('click', async ()=>{
@@ -3615,6 +3978,19 @@ function startStatsAutoRefresh() {
         const accountName = isAdmin && selected ? selected : null;
         loadUserStats(accountName, {preserve:true, force:true});
     }, 30000);
+}
+
+function startActivityAutoRefresh() {
+    if (activityRefreshTimer) return;
+    const refresh = ()=>{
+        const userPage=document.getElementById('page-user');
+        if (!isAuthed() || document.visibilityState !== 'visible' || !userPage?.classList.contains('active')) return;
+        const selected=document.getElementById('user-account')?.value;
+        const accountName=isAdmin && selected ? selected : currentUsername;
+        if (accountName) loadTrades(accountName);
+    };
+    activityRefreshTimer=setInterval(refresh,15000);
+    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refresh();});
 }
 
 // Load stats on page load - just do a simple update
