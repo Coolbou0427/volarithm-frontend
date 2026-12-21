@@ -3668,8 +3668,9 @@ def api_settings(user: User = Depends(get_current_user)):
     return {"default_stake": float(get_default_stake())}
 
 
-def _position_cost_since(ledger_path: Path, start_dt: datetime):
+def _position_cost_since(ledger_path: Path, start_dt: datetime, active_token_ids: Optional[List[str]] = None):
     lots = {"UP": [], "DOWN": []}
+    active_ids = {str(value).strip().lower() for value in (active_token_ids or []) if value}
     try:
         with open(ledger_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -3689,6 +3690,10 @@ def _position_cost_since(ledger_path: Path, start_dt: datetime):
                     rdt = None
                 if rdt is not None and rdt < start_dt:
                     continue
+                if active_ids:
+                    token_id = str(rec.get("token_id") or rec.get("tokenId") or "").strip().lower()
+                    if token_id not in active_ids:
+                        continue
                 ev = str(rec.get("event") or "").upper()
                 try:
                     size = float(rec.get("size") or 0.0)
@@ -3734,9 +3739,15 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
         name = user.username
     home_snapshot = _stored_home_account_stats(name)
     ledger = STATE / name / "trades.jsonl"
-    start = today_noon_et(now_et())
-    cost = _position_cost_since(ledger, start)
     d = _active_market_date()
+    start = today_noon_et(now_et())
+    try:
+        active_up, active_down, _active_market = _resolve_market_for_date(d)
+        active_token_ids = [str(value) for value in (active_up, active_down) if value]
+    except Exception as exc:
+        print(f"Could not resolve current market for {name} invested amount: {exc}")
+        active_token_ids = []
+    cost = _position_cost_since(ledger, start, active_token_ids)
     quote = _CURRENT_PRICES_CACHE.get("data") or {}
     cached_prices = quote if quote.get("date") == d.isoformat() else {}
     def _mid(side):
