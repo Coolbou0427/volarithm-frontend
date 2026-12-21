@@ -7,9 +7,12 @@ let currentUsername = '';
 const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles';
 let userTimezone = browserTimezone;
 let marketLiveTimer = null;
+let testPreviewDateTimer = null;
 const MARKET_LIVE_REFRESH_MS = 30000;
 const MARKET_SERIES_REFRESH_MS = 60000;
 let marketEmbedInFlight = false;
+let marketEmbedQueuedOptions = null;
+let testFakeDataEnabled = true;
 let marketSeriesCache = null;
 let marketSeriesLastRefreshMs = 0;
 let dailyPnlRequestId = 0;
@@ -227,8 +230,8 @@ function show(page) {
         }
         el.removeAttribute('data-loading');
     });
-    const activeNavId = target?.id === 'page-user' ? 'nav-user' : target?.id === 'page-admin' ? 'nav-admin' : target?.id === 'page-home' ? 'nav-home' : '';
-    ['nav-home','nav-user','nav-admin'].forEach((id)=>{
+    const activeNavId = target?.id === 'page-user' ? 'nav-user' : target?.id === 'page-admin' ? 'nav-admin' : target?.id === 'page-test' ? (isAdmin&&location.pathname.toLowerCase().startsWith('/test')?'nav-test':'nav-user') : target?.id === 'page-home' ? 'nav-home' : '';
+    ['nav-home','nav-user','nav-admin','nav-test'].forEach((id)=>{
         const link = document.getElementById(id);
         if (!link) return;
         const active = id === activeNavId;
@@ -242,11 +245,15 @@ function routeFromLocation(){
     const p = (location.pathname || '/').toLowerCase();
     if (!(p.startsWith('/user') || p.startsWith('/home'))) stopMarketLiveUpdates();
     if (p.startsWith('/admin')) { if (isAuthed() && isAdmin){ show('#page-admin'); loadAdmin(); } else { show('#page-home'); } closeMenus(); return; }
+    if (p.startsWith('/test')) { if (isAuthed() && isAdmin){ show('#page-test'); renderTestPage(); } else { try{history.replaceState(null,'','/about')}catch(_){} show('#page-home'); } closeMenus(); return; }
     if (p.startsWith('/profile')) { if (isAuthed()){ loadProfile(); show('#page-profile'); } else { show('#page-home'); } closeMenus(); return; }
     if (p.startsWith('/user') || p.startsWith('/home')) {
         if (isAuthed()) {
             show('#page-user');
             loadUserData({preserve:true});
+        } else if(p.startsWith('/home')){
+            show('#page-test');
+            renderTestPage();
         } else {
             try { history.replaceState(null, '', '/about'); } catch (_) {}
             show('#page-home');
@@ -271,7 +278,7 @@ function routeFromHash(){
     if (!(h.startsWith('#/user') || h.startsWith('#/home'))) stopMarketLiveUpdates();
     if (h.startsWith('#/admin')) { if (isAuthed() && isAdmin){ show('#page-admin'); loadAdmin(); } else { show('#page-home'); } return true; }
     if (h.startsWith('#/profile')) { if (isAuthed()){ loadProfile(); show('#page-profile'); } else { show('#page-home'); } return true; }
-    if (h.startsWith('#/user') || h.startsWith('#/home')) { if (isAuthed()){ show('#page-user'); loadUserData({preserve:true}); } else { show('#page-home'); } return true; }
+    if (h.startsWith('#/user') || h.startsWith('#/home')) { if (isAuthed()){ show('#page-user'); loadUserData({preserve:true}); } else if(h.startsWith('#/home')){show('#page-test');renderTestPage()}else show('#page-home'); return true; }
     if (h.startsWith('#/about')) { show('#page-home'); return true; }
     return false;
 }
@@ -282,6 +289,105 @@ window.addEventListener('hashchange', ()=>{ if (!routeFromHash()) routeFromLocat
 $('#nav-home').addEventListener('click', (e)=>{ e.preventDefault(); try{ history.pushState({},'', '/about'); }catch(_){} routeFromLocation(); });
 $('#nav-user').addEventListener('click', (e)=>{ e.preventDefault(); try{ history.pushState({},'', '/home'); }catch(_){} routeFromLocation(); });
 $('#nav-admin').addEventListener('click', (e)=>{ e.preventDefault(); try{ history.pushState({},'', '/admin'); }catch(_){} routeFromLocation(); });
+$('#nav-test')?.addEventListener('click',e=>{e.preventDefault();history.pushState({},'','/test');routeFromLocation()});
+
+function isTestAccount(name){return String(name||'').trim().toLowerCase().replace(/[^a-z0-9]/g,'')==='test'}
+const testPreviewStats={total_profit:8.42,current_stake:24,current_position_cost:18.75,total_balance:126.42};
+let testPreviewCache=null;
+function syncTestFakeToggle(){
+    const wrap=document.getElementById('test-fake-toggle-wrap'),input=document.getElementById('test-fake-toggle');
+    const visible=isAdmin&&isTestAccount(document.getElementById('user-account')?.value);
+    wrap?.classList.toggle('hidden',!visible);
+    if(input)input.checked=testFakeDataEnabled;
+}
+document.getElementById('test-fake-toggle')?.addEventListener('change',event=>{
+    testFakeDataEnabled=event.currentTarget.checked;
+    const account=document.getElementById('user-account')?.value;
+    if(!isAdmin||!isTestAccount(account))return;
+    loadTrades(account);
+    loadUserStats(account,{preserve:false,force:true});
+    loadDailyPnl(account);
+    updatePolymarketEmbed({showLoading:false,setupLive:true,allowFastPath:false});
+});
+function getTestPreviewData(){
+    const now=Date.now(),timeZone=userTimezone||browserTimezone;
+    const local=tzParts(timeZone,new Date(now));
+    const today=new Date(Date.UTC(local.year,local.month-1,local.day));
+    const tomorrow=new Date(Date.UTC(local.year,local.month-1,local.day+1));
+    const openMs=utcMsForWall(timeZone,today.getUTCFullYear(),today.getUTCMonth(),today.getUTCDate(),9);
+    const closeMs=utcMsForWall(timeZone,tomorrow.getUTCFullYear(),tomorrow.getUTCMonth(),tomorrow.getUTCDate(),9);
+    const date=`${today.getUTCFullYear()}-${String(today.getUTCMonth()+1).padStart(2,'0')}-${String(today.getUTCDate()).padStart(2,'0')}`;
+    const cacheKey=`${timeZone}:${date}`;
+    if(testPreviewCache?.key===cacheKey)return testPreviewCache.data;
+    const duration=closeMs-openMs;
+    const clamp=n=>Math.max(0.08,Math.min(.92,n));
+    let seed=812731;const random=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296};
+    const points=[];let value=.50,velocity=0;
+    for(let i=0;i<=720;i++){
+        const t=openMs+duration*i/720;
+        velocity=velocity*.72+(random()-.5)*.045;
+        const wave=Math.sin(i/17)*.0014+Math.sin(i/43)*.0009;
+        value=clamp(value+velocity*.13+wave);
+        points.push({ts:new Date(t).toISOString(),up:value});
+    }
+    // Six varied fills, including a tight pair to exercise label collisions and scrubbing.
+    const fills=[
+        [.15,'BUY_UP',8.5,.48], [.33,'SELL_UP',3,.57], [.337,'BUY_DOWN',6.25,.61],
+        [.55,'SELL_DOWN',2.5,.68], [.73,'BUY_UP',5,.53], [.91,'SELL_UP',4,.62]
+    ];
+    const trades=fills.map(([fraction,event,size,price],index)=>({
+        key:`test-preview-${date}-${index}`,ts:new Date(openMs+duration*fraction).toISOString(),event,size,price,
+        notional:size*price,dry_run:true
+    })).sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts));
+    const marketTitleDate=new Intl.DateTimeFormat(undefined,{month:'long',day:'numeric',timeZone}).format(new Date(openMs));
+    const active={date,is_active:true,open_utc:new Date(openMs).toISOString(),close_utc:new Date(closeMs).toISOString(),
+        market:{question:`Bitcoin Up or Down on ${marketTitleDate}?`,slug:`bitcoin-up-or-down-test-${date}`,closed:false}};
+    const endPoint=points.at(-1)?.up??.5;
+    const data={date,openMs,closeMs,points,trades,active,prices:{up:{mid:endPoint},down:{mid:1-endPoint}},btcChange:{change:-428},stats:testPreviewStats,
+        dailyPnl:[{date,net:8.42,pnl_pct:7.1,trades:trades.length,accounts:1}]};
+    testPreviewCache={key:cacheKey,data};
+    return data;
+}
+function startTestPreviewDateUpdates(){
+    if(testPreviewDateTimer)return;
+    testPreviewDateTimer=setInterval(()=>{
+        if(!testPreviewCache)return;
+        const previousDate=testPreviewCache.data.date;
+        const demo=getTestPreviewData();
+        if(demo.date===previousDate)return;
+        if(document.querySelector('#page-test.active'))renderTestPage();
+        const account=document.getElementById('user-account')?.value;
+        if(isAdmin&&testFakeDataEnabled&&isTestAccount(account)&&document.querySelector('#page-user.active')){
+            loadTrades(account);
+            loadUserStats(account,{preserve:false,force:true});
+            loadDailyPnl(account);
+            updatePolymarketEmbed({showLoading:false,setupLive:true,allowFastPath:false});
+        }
+    },60000);
+}
+function renderTestPage(){
+    startTestPreviewDateUpdates();
+    const demo=getTestPreviewData();
+    currentActivityAccount='test-preview';
+    currentActivityTrades=demo.trades;
+    linkActivity(null);
+    activityRows.forEach((row,key)=>{if(key.startsWith('test-preview-'))activityRows.delete(key)});
+    renderActivity($('#test-activity-list'),demo.trades);
+    const count=$('#test-trade-count');if(count)count.textContent=`${demo.trades.length} trades`;
+    const mainLabelToggle=document.getElementById('show-trade-labels');
+    const testLabelToggle=document.getElementById('test-show-trade-labels');
+    if(testLabelToggle)testLabelToggle.checked=mainLabelToggle?.checked??true;
+    renderDailyPnlRows($('#test-daily-pnl-list'),demo.dailyPnl);
+    const host=$('#test-polymarket-host');
+    renderLocalGraphCard(host,demo.active.market.slug,demo.active,{points:demo.points,open_utc:demo.active.open_utc,close_utc:demo.active.close_utc},demo.prices,demo.btcChange,true,{stageId:'test-ym-graph-stage',labelToggle:$('#test-show-trade-labels'),fullMarketWindow:true});
+}
+function syncTradeLabelToggles(source){
+    const checked=source.checked;
+    for(const toggle of [document.getElementById('show-trade-labels'),document.getElementById('test-show-trade-labels')])if(toggle)toggle.checked=checked;
+    document.getElementById('ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
+    document.getElementById('test-ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
+}
+$('#test-show-trade-labels')?.addEventListener('change',event=>syncTradeLabelToggles(event.currentTarget));
 
 // Auth dialog
 const dlg = $('#dlg-auth');
@@ -373,6 +479,7 @@ const drop = document.getElementById('nav-hamburger');
 const linkAbout = document.getElementById('menu-about');
 const linkHome = document.getElementById('menu-home');
 const linkAdmin = document.getElementById('menu-admin');
+const linkTest = document.getElementById('menu-test');
 if (!btn || !drop) return;
 function close(){ drop.classList.add('hidden'); }
 btn.addEventListener('click', (e)=>{ e.stopPropagation(); drop.classList.toggle('hidden'); });
@@ -380,6 +487,7 @@ document.addEventListener('click', (e)=>{ if (!drop.classList.contains('hidden')
 linkAbout?.addEventListener('click', (e)=>{ e.preventDefault?.(); try{ history.pushState({},'', '/about'); }catch(_){} close(); routeFromLocation(); });
 linkHome?.addEventListener('click', (e)=>{ e.preventDefault?.(); try{ history.pushState({},'', '/home'); }catch(_){} close(); routeFromLocation(); });
 linkAdmin?.addEventListener('click', (e)=>{ e.preventDefault?.(); try{ history.pushState({},'', '/admin'); }catch(_){} close(); routeFromLocation(); });
+linkTest?.addEventListener('click',()=>close());
 
 // Reflect nav visibility in hamburger - sync Home and Admin links
 const navUser = document.getElementById('nav-user');
@@ -505,7 +613,7 @@ async function postLogin(){
     $('#user-menu').classList.remove('hidden');
     // Keep the public strategy overview available after sign in.
     $('#nav-user').classList.remove('hidden');
-    if (isAdmin) $('#nav-admin').classList.remove('hidden');
+    if (isAdmin) { $('#nav-admin').classList.remove('hidden'); $('#nav-test')?.classList.remove('hidden'); $('#menu-test')?.classList.remove('hidden'); }
 
     // Check bot status for non-admin users
     if (!isAdmin) {
@@ -1062,11 +1170,9 @@ function renderPredictionMarketCard(host, slug, payload){
 
 // Keep the preview switch outside the chart so live redraws preserve its state.
 const tradeLabelToggle = document.getElementById('show-trade-labels');
-tradeLabelToggle?.addEventListener('change',()=>{
-    document.getElementById('ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
-});
+tradeLabelToggle?.addEventListener('change',event=>syncTradeLabelToggles(event.currentTarget));
 
-function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, livePrice=true){
+function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, livePrice=true, options={}){
     const originalLayout = document.documentElement.dataset.layout === 'original';
     const title = String(active?.market?.question || active?.market?.title || slug || "Today's market").trim();
     const marketUrl = `https://polymarket.com/event/${encodeURIComponent(slug)}`;
@@ -1089,6 +1195,8 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
     const pts = Array.isArray(daySeries?.points) ? daySeries.points : [];
     const safeTitle = title.replace(/[&<>"']/g, (char)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
     const nowMs = Date.now();
+    const requestedCloseMs=Date.parse(active?.close_utc||active?.market?.close_utc);
+    const pointCutoff=options.fullMarketWindow&&Number.isFinite(requestedCloseMs)?requestedCloseMs:nowMs;
     const normalized = pts
         .map((p)=>{
             const ts = String(p?.ts || '');
@@ -1105,7 +1213,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         })
         .filter((p)=>Number.isFinite(p.up))
         .filter((p)=>Number.isFinite(p.t))
-        .filter((p)=>p.t <= (nowMs + 60 * 1000))
+        .filter((p)=>p.t <= (pointCutoff + 60 * 1000))
         .sort((a,b)=>a.t-b.t);
 
     const W = 980;
@@ -1137,7 +1245,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
     const [year,month,day] = marketDate ? marketDate.slice(1).map(Number)
         : [localNow.year,localNow.month,localNow.day + (localNow.hour >= 12 ? 1 : 0)];
     const suppliedOpen = Date.parse(active?.open_utc || active?.market?.open_utc);
-    const suppliedClose = Date.parse(active?.close_utc || active?.market?.close_utc);
+    const suppliedClose = requestedCloseMs;
     const openMs = Number.isFinite(suppliedOpen) ? suppliedOpen : utcMsForWall(eastern,year,month-1,day-1,12);
     const closeMs = Number.isFinite(suppliedClose) ? suppliedClose : utcMsForWall(eastern,year,month-1,day,12);
     const footerTime = new Intl.DateTimeFormat([], {timeZone,hour:'numeric',minute:'2-digit',timeZoneName:'short'});
@@ -1146,7 +1254,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         // Deliberately end at "now", not the scheduled market close.  The
         // visible range expands through the day while retaining its 9 AM PT
         // (noon ET) market-open anchor.
-        return { startMs: openMs, endMs: Math.min(nowMs,closeMs) };
+        return { startMs: openMs, endMs: options.fullMarketWindow ? closeMs : Math.min(nowMs,closeMs) };
     }
 
     function pointsForRange(){
@@ -1184,10 +1292,10 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         const tickRatios = [0, .375, .75, 1];
         const ticks = tickRatios.map((r)=>{
             const ts = startMs + r * (endMs - startMs);
-            return r === 1 && active?.is_active !== false ? 'Now' : labelFor(ts);
+            return r === 1 && active?.is_active !== false && !options.fullMarketWindow ? 'Now' : labelFor(ts);
         });
         return `
-            <div class="ym-graph-stage" id="ym-graph-stage">
+            <div class="ym-graph-stage" id="${options.stageId || 'ym-graph-stage'}">
                 <svg class="ym-graph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Market probability graph">
                     ${gridMarkup}
                     ${path ? `<path d="${path}" class="ym-line up"></path>` : ''}
@@ -1208,7 +1316,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         `;
     }
 
-    const sourceLink = document.querySelector('.market-source');
+    const sourceLink = host.closest('.market-panel')?.querySelector('.market-source') || document.querySelector('.market-source');
     if (sourceLink){ sourceLink.href = marketUrl; sourceLink.textContent = 'View on Polymarket ↗'; }
     host.innerHTML = `
         <div class="yahoo-market-card yahoo-graph-card">
@@ -1233,7 +1341,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
     const deltaEl = host.querySelector('#ym-delta');
 
     function bindHover(data, bounds){
-        const stage = graphWrap?.querySelector('#ym-graph-stage');
+        const stage = graphWrap?.querySelector(`#${options.stageId || 'ym-graph-stage'}`);
         const line = graphWrap?.querySelector('#ym-hover-line');
         const dot = graphWrap?.querySelector('#ym-hover-dot');
         const tip = graphWrap?.querySelector('#ym-tooltip');
@@ -1291,7 +1399,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         function positionLabels(items,width,height){
             if (!items.length) return;
             const available = Math.max(1,width - 35);
-            const labels = tradeLabelToggle?.checked ?? true;
+            const labels = options.labelToggle?.checked ?? tradeLabelToggle?.checked ?? true;
             // In dots-only mode give overlapping trades small adjacent scrub
             // targets without leaving the full label hit areas on the plot.
             const slot = Math.min(labels ? 52 : 14,available/items.length);
@@ -1631,6 +1739,7 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
     const setupLive = opts.setupLive !== false;
     const allowFastPath = opts.allowFastPath !== false;
     if (marketEmbedInFlight && !showLoading){
+        marketEmbedQueuedOptions=opts;
         return;
     }
     marketEmbedInFlight = true;
@@ -1652,6 +1761,19 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
             setMarketHostLoading(host);
         } else {
             clearMarketLoadingState(host);
+        }
+
+        const selectedAccount=document.getElementById('user-account')?.value;
+        if(isAdmin&&isTestAccount(selectedAccount)&&testFakeDataEnabled){
+            const demo=getTestPreviewData();
+            renderLocalGraphCard(host,demo.active.market.slug,demo.active,
+                {points:demo.points,open_utc:demo.active.open_utc,close_utc:demo.active.close_utc},
+                demo.prices,demo.btcChange,true,{fullMarketWindow:true,labelToggle:document.getElementById('show-trade-labels')});
+            clearMarketLoadingState(host);
+            if(setupLive&&!marketLiveTimer){
+                marketLiveTimer=setInterval(()=>updateLegacyPolymarketEmbed({showLoading:false,setupLive:false}).catch(()=>{}),Math.max(1000,MARKET_LIVE_REFRESH_MS));
+            }
+            return;
         }
 
         const seriesStale = !marketSeriesLastRefreshMs || (Date.now() - marketSeriesLastRefreshMs >= MARKET_SERIES_REFRESH_MS);
@@ -1738,6 +1860,9 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
         }
     } finally {
         marketEmbedInFlight = false;
+        const queuedOptions=marketEmbedQueuedOptions;
+        marketEmbedQueuedOptions=null;
+        if(queuedOptions)queueMicrotask(()=>updateLegacyPolymarketEmbed(queuedOptions).catch(()=>{}));
         if (setupLive && !marketLiveTimer && document.getElementById('page-user')?.classList.contains('active')){
             marketLiveTimer = setInterval(()=>updateLegacyPolymarketEmbed({showLoading:false,setupLive:false}).catch(()=>{}), Math.max(1000,MARKET_LIVE_REFRESH_MS));
         }
@@ -1932,6 +2057,7 @@ async function loadUserData(opts = {}){
             sel.value = preferred.value;
             rememberViewingAccount(sel.value);
             syncUserAccountMenuFromSelect();
+            syncTestFakeToggle();
             const selectedAccountNeedsLoad = sel.value !== rememberedAccount;
             const selectedStatsPromise = selectedAccountNeedsLoad
                 ? loadUserStats(sel.value, {preserve:false, force:true})
@@ -1950,13 +2076,16 @@ async function loadUserData(opts = {}){
         sel.onchange = ()=>{
             rememberViewingAccount(sel.value);
             syncUserAccountMenuFromSelect();
+            syncTestFakeToggle();
             loadTrades(sel.value);
             loadUserStats(sel.value, {preserve:false, force:true});
             loadDailyPnl(sel.value);
+            updatePolymarketEmbed({showLoading:false,setupLive:true,allowFastPath:true});
         };
     }
     // Ensure the parallel tasks finish before we complete load
     await Promise.allSettled([statsPromise, embedPromise]);
+    if(isAdmin&&isTestAccount(sel?.value))await updatePolymarketEmbed({showLoading:false,setupLive:true,allowFastPath:false});
 
 
     } catch (error) {
@@ -2001,7 +2130,9 @@ async function loadUserStats(accountName = null, opts = {}) {
         // The summary is account-scoped for admins and includes the selected
         // account's pause state. Ignore responses superseded by a newer choice.
         try {
-            if (requestedAccount === '*') {
+            if (isTestAccount(requestedAccount) && isAdmin && testFakeDataEnabled) {
+                summary={...testPreviewStats};
+            } else if (requestedAccount === '*') {
                 const [accountsResponse, tradingResponse] = await Promise.all([
                     fetch('/api/accounts', {headers:authHeaders()}),
                     fetch('/api/trading/accounts', {headers:authHeaders()}),
@@ -2182,7 +2313,8 @@ function linkActivity(key, reveal=false){
     if (!row) return;
     row.classList.add('linked');
     if (!reveal || !row.classList.contains('activity-row')) return;
-    const wrap = document.getElementById('trades-wrap');
+    const wrap = row.closest('.activity-scroll');
+    if (!wrap) return;
     const box = wrap.getBoundingClientRect();
     const bounds = row.getBoundingClientRect();
     if (bounds.top < box.top || bounds.bottom > box.bottom) {
@@ -2229,23 +2361,43 @@ function renderActivity(body, trades){
     body.replaceChildren(fragment);
 }
 
-function pointFromActivity(key){
-    document.getElementById('ym-graph-stage')?.dispatchEvent(new CustomEvent('activityfocus',{detail:key}));
+function pointFromActivity(key,page){
+    const stage = document.querySelector(`${page || '#page-user'} .ym-graph-stage`);
+    stage?.dispatchEvent(new CustomEvent('activityfocus',{detail:key}));
 }
-const activityList = document.querySelector('.activity-list');
-activityList?.addEventListener('pointerover',event=>{
-    const row = event.target.closest('.activity-row');
-    if (row && !row.contains(event.relatedTarget)) pointFromActivity(row.dataset.tradeKey);
+document.querySelectorAll('.activity-list').forEach(activityList=>{
+    const page=activityList.closest('#page-test')?'#page-test':'#page-user';
+    activityList.addEventListener('pointerover',event=>{
+        const row = event.target.closest('.activity-row');
+        if (row && !row.contains(event.relatedTarget)) pointFromActivity(row.dataset.tradeKey,page);
+    });
+    activityList.addEventListener('pointerleave',()=>pointFromActivity(null,page));
+    activityList.addEventListener('focusin',event=>pointFromActivity(event.target.dataset.tradeKey,page));
+    activityList.addEventListener('focusout',()=>pointFromActivity(null,page));
 });
-activityList?.addEventListener('pointerleave',()=>pointFromActivity(null));
-activityList?.addEventListener('focusin',event=>pointFromActivity(event.target.dataset.tradeKey));
-activityList?.addEventListener('focusout',()=>pointFromActivity(null));
 document.addEventListener('keydown',event=>{
-    if (event.key === 'Escape') pointFromActivity(null);
+    if (event.key === 'Escape') pointFromActivity(null,document.querySelector('#page-test.active')?'#page-test':'#page-user');
 });
 
 async function loadTrades(name){
     const requestId = ++tradesRequestId;
+    if(isAdmin&&isTestAccount(name)&&testFakeDataEnabled){
+        startTestPreviewDateUpdates();
+        const demo=getTestPreviewData();
+        currentActivityAccount=String(name);
+        currentActivitySignature=`test-preview:${demo.date}`;
+        currentActivityTrades=demo.trades;
+        linkActivity(null);
+        activityRows.clear();
+        const body=$('#trades-body'),wrap=document.getElementById('trades-wrap'),empty=document.getElementById('user-empty');
+        renderActivity(body,demo.trades);
+        wrap?.classList.remove('hidden');
+        empty?.classList.add('hidden');
+        const count=document.getElementById('trade-count');
+        if(count)count.textContent=`${demo.trades.length} trades`;
+        document.querySelector('#page-user .ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
+        return;
+    }
     if (name !== currentActivityAccount) {
         currentActivityAccount = name;
         currentActivitySignature = '';
@@ -2813,31 +2965,14 @@ function profileSafeValue(){
     return (el?.dataset?.value || '').trim();
 }
 
-async function loadDailyPnl(accountName = null){
-    const list = document.getElementById('daily-pnl-list');
-    if (!list) return;
-    const requestId = ++dailyPnlRequestId;
-    const hasExistingContent = !!list.firstElementChild;
-    list.setAttribute('aria-busy','true');
-    if (!hasExistingContent) {
-        const skeletonRows = Array.from({length:4},()=>'<div class="daily-pnl-skeleton-row" aria-hidden="true"><div class="daily-pnl-skeleton-copy"><span class="daily-pnl-shimmer daily-pnl-shimmer-date"></span><span class="daily-pnl-shimmer daily-pnl-shimmer-detail"></span></div><div class="daily-pnl-skeleton-numbers"><span class="daily-pnl-shimmer daily-pnl-shimmer-result"></span><span class="daily-pnl-shimmer daily-pnl-shimmer-return"></span></div></div>').join('');
-        list.innerHTML = `<div class="daily-pnl-loading" role="status" aria-label="Loading daily P&amp;L">${skeletonRows}<span class="sr-only">Loading finalized daily results</span></div>`;
+function renderDailyPnlRows(list,days){
+    if(!list)return;
+    list.setAttribute('aria-busy','false');
+    if(!days?.length){
+        list.innerHTML='<div class="daily-pnl-empty-state" role="status"><div class="empty-icon" aria-hidden="true">&#128196;</div><div class="empty-title">No trades yet</div><div class="empty-desc">Finalized daily results will appear here after confirmed trades.</div></div>';
+        return;
     }
-    try{
-        const params = new URLSearchParams();
-        if (isAdmin && accountName) params.set('account', accountName);
-        const suffix = params.size ? `?${params.toString()}` : '';
-        const response = await fetch(`/api/history/daily${suffix}`, {headers: authHeaders()});
-        if (!response.ok) throw new Error('Could not load daily P&L');
-        const payload = await response.json().catch(()=>({}));
-        if (requestId !== dailyPnlRequestId) return;
-        list.setAttribute('aria-busy','false');
-        const days = Array.isArray(payload?.days) ? payload.days : [];
-        if (!days.length){
-            list.innerHTML = '<div class="daily-pnl-empty-state" role="status"><div class="empty-icon" aria-hidden="true">&#128196;</div><div class="empty-title">No trades yet</div><div class="empty-desc">Finalized daily results will appear here after confirmed trades.</div></div>';
-            return;
-        }
-        list.replaceChildren(...days.map((day)=>{
+    list.replaceChildren(...days.map((day)=>{
             const net = Number(day?.net) || 0;
             const pnlPct = typeof day?.pnl_pct === 'number' ? day.pnl_pct : NaN;
             const row = document.createElement('div');
@@ -2870,6 +3005,31 @@ async function loadDailyPnl(accountName = null){
             row.append(copy, numbers);
             return row;
         }));
+}
+
+async function loadDailyPnl(accountName = null,listId='daily-pnl-list'){
+    const list = document.getElementById(listId);
+    if (!list) return;
+    const requestId = ++dailyPnlRequestId;
+    if(isTestAccount(accountName)&&isAdmin&&testFakeDataEnabled&&listId==='daily-pnl-list'){
+        renderDailyPnlRows(list,getTestPreviewData().dailyPnl);
+        return;
+    }
+    const hasExistingContent = !!list.firstElementChild;
+    list.setAttribute('aria-busy','true');
+    if (!hasExistingContent) {
+        const skeletonRows = Array.from({length:4},()=>'<div class="daily-pnl-skeleton-row" aria-hidden="true"><div class="daily-pnl-skeleton-copy"><span class="daily-pnl-shimmer daily-pnl-shimmer-date"></span><span class="daily-pnl-shimmer daily-pnl-shimmer-detail"></span></div><div class="daily-pnl-skeleton-numbers"><span class="daily-pnl-shimmer daily-pnl-shimmer-result"></span><span class="daily-pnl-shimmer daily-pnl-shimmer-return"></span></div></div>').join('');
+        list.innerHTML = `<div class="daily-pnl-loading" role="status" aria-label="Loading daily P&amp;L">${skeletonRows}<span class="sr-only">Loading finalized daily results</span></div>`;
+    }
+    try{
+        const params = new URLSearchParams();
+        if (isAdmin && accountName) params.set('account', accountName);
+        const suffix = params.size ? `?${params.toString()}` : '';
+        const response = await fetch(`/api/history/daily${suffix}`, {headers: authHeaders()});
+        if (!response.ok) throw new Error('Could not load daily P&L');
+        const payload = await response.json().catch(()=>({}));
+        if (requestId !== dailyPnlRequestId) return;
+        renderDailyPnlRows(list,Array.isArray(payload?.days)?payload.days:[]);
     }catch(error){
         if (requestId !== dailyPnlRequestId) return;
         list.setAttribute('aria-busy','false');

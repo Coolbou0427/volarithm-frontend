@@ -7,11 +7,11 @@
     <script>
         (()=>{const key='volarithm.appearance.v1';let p={layout:'experimental',mode:'system',palette:'harbor'};try{const s=JSON.parse(localStorage.getItem(key)||'null')||{};if(['original','experimental'].includes(s.layout))p.layout=s.layout;if(['system','light','dark'].includes(s.mode))p.mode=s.mode;if(['harbor','slate','sand'].includes(s.palette))p.palette=s.palette;if('motion'in s){delete s.motion;localStorage.setItem(key,JSON.stringify(s))}}catch{}const m=p.mode==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):p.mode;const r=document.documentElement;r.dataset.layout=p.layout;r.dataset.mode=m;r.dataset.modePreference=p.mode;r.dataset.palette=p.palette;r.dataset.corners='square'})();
     </script>
-    <link id="experimental-style" rel="stylesheet" href="/static/style.css?v=profile-r34" />
+    <link id="experimental-style" rel="stylesheet" href="/static/style.css?v=test-preview-r2" />
     <link id="original-style" rel="stylesheet" media="not all" href="/static/style-original.css?v=223fd77-recovered-r4" />
     <link id="original-refinement-style" rel="stylesheet" media="not all" href="/static/refinement-original.css?v=20261216-system-light-r6" />
     <link rel="stylesheet" href="/static/corner-style.css?v=20261216-square-fixed-9" />
-    <link rel="stylesheet" href="/static/chart-trades.css?v=6" />
+    <link rel="stylesheet" href="/static/chart-trades.css?v=7" />
     <!-- The live market chart is rendered from current data; Polymarket iframe is the fallback. -->
     <style>
         /* Prevent initial flash of the wrong page before JS routing runs */
@@ -32,8 +32,9 @@
             </a>
             <nav class="nav">
                 <a href="/" id="nav-home">About</a>
-                <a href="/home" id="nav-user" class="hidden">Home</a>
+                <a href="/home" id="nav-user">Home</a>
                 <a href="/admin" id="nav-admin" class="hidden">Admin</a>
+                <a href="/test" id="nav-test" class="hidden">Test</a>
             </nav>
             <div class="menu-wrap">
                 <button id="menu-btn" class="menu-btn" aria-label="Menu" title="Menu">&#9776;</button>
@@ -41,6 +42,7 @@
                     <button class="drop-item" id="menu-home">Home</button>
                     <button class="drop-item" id="menu-about">About</button>
                     <button class="drop-item hidden" id="menu-admin">Admin</button>
+                    <a class="drop-item hidden" id="menu-test" href="/test">Test</a>
                 </div>
             </div>
             <div class="header-actions">
@@ -129,7 +131,7 @@
             </section>
             <section class="card trade-history-card activity-panel" aria-labelledby="activity-title">
                 <div class="trade-history-heading panel-head">
-                    <h3 id="activity-title">Activity</h3><span id="trade-count" class="trade-count" aria-live="polite">Loading activity</span>
+                    <div class="activity-heading-main"><h3 id="activity-title">Activity</h3><label id="test-fake-toggle-wrap" class="trade-label-toggle test-fake-toggle hidden"><span>Fake data</span><span class="switch"><input id="test-fake-toggle" type="checkbox" role="switch" checked autocomplete="off"><span class="slider"></span></span></label></div><span id="trade-count" class="trade-count" aria-live="polite">Loading activity</span>
                 </div>
                 <div id="user-empty" class="empty-state activity-empty hidden" aria-live="polite">
                     <div class="empty-icon" aria-hidden="true">&#128196;</div>
@@ -148,6 +150,20 @@
             </section>
         </div>
     </section>
+
+        <section id="page-test" class="page home-view" aria-labelledby="test-title">
+            <div class="home-heading"><div class="page-shell-heading"><h2 id="test-title">My trades</h2></div></div>
+            <section class="card figures-panel" aria-label="Test account figures"><div class="stats">
+                <div class="stat"><span class="k">Total profit</span><span class="v positive">$8.42</span></div><div class="stat"><span class="k">Current stake</span><span class="v">$24.00</span></div><div class="stat"><span class="k">Currently invested</span><span class="v">$18.75</span></div><div class="stat"><span class="k">Wallet balance</span><span class="v">$126.42</span></div>
+            </div></section>
+            <div class="home-grid">
+                <section class="card market-panel" aria-labelledby="test-market-title"><div class="section-heading-row panel-head market-heading-row"><h3 id="test-market-title">Today's market</h3><label class="trade-label-toggle"><span class="switch"><input id="test-show-trade-labels" type="checkbox" role="switch" checked autocomplete="off"><span class="slider"></span></span>Trade labels</label><a class="market-source" href="https://polymarket.com" target="_blank" rel="noopener">View on Polymarket ↗</a></div>
+                    <div class="market-embed-shell"><div class="polymarket-chart-frame" id="test-polymarket-host" role="region" aria-label="Test Bitcoin market probability chart"></div></div>
+                </section>
+                <section class="card trade-history-card activity-panel" aria-labelledby="test-activity-title"><div class="trade-history-heading panel-head"><h3 id="test-activity-title">Activity</h3><span class="trade-count" id="test-trade-count">6 trades</span></div><div class="activity-scroll test-activity-scroll" tabindex="0" role="region" aria-label="Test trade activity"><ul class="activity-list" id="test-activity-list"></ul></div></section>
+                <section class="card daily-pnl-card pnl-panel" aria-labelledby="test-pnl-title"><div class="daily-pnl-heading panel-head"><div><h3 id="test-pnl-title">Daily P&amp;L</h3><p>Finalized days only</p></div></div><div class="daily-pnl-list" id="test-daily-pnl-list" role="list" aria-label="Finalized daily profit and loss"></div></section>
+            </div>
+        </section>
 
         <!-- Profile page -->
         <section id="page-profile" class="page">
@@ -531,8 +547,9 @@
             </a>
             <nav class="nav">
                 <a href="/" id="nav-home">About</a>
-                <a href="/home" id="nav-user" class="hidden">Home</a>
+                <a href="/home" id="nav-user">Home</a>
                 <a href="/admin" id="nav-admin" class="hidden">Admin</a>
+                <a href="/test" id="nav-test" class="hidden">Test</a>
             </nav>
             <div class="menu-wrap">
                 <button id="menu-btn" class="menu-btn" aria-label="Menu" title="Menu">&#9776;</button>
@@ -540,6 +557,7 @@
                     <button class="drop-item" id="menu-home">Home</button>
                     <button class="drop-item" id="menu-about">About</button>
                     <button class="drop-item hidden" id="menu-admin">Admin</button>
+                    <a class="drop-item hidden" id="menu-test" href="/test">Test</a>
                 </div>
             </div>
             <div class="header-actions">
@@ -712,7 +730,7 @@
             </div>
             <div class="card trade-history-card" style="max-width: 1100px; margin-left:auto; margin-right:auto;">
                 <div class="trade-history-heading">
-                    <div><span class="section-kicker">Confirmed ledger</span><h3>Activity</h3></div>
+                    <div class="activity-heading-main"><div><span class="section-kicker">Confirmed ledger</span><h3>Activity</h3></div><label id="test-fake-toggle-wrap" class="trade-label-toggle test-fake-toggle hidden"><span>Fake data</span><span class="switch"><input id="test-fake-toggle" type="checkbox" role="switch" checked autocomplete="off"><span class="slider"></span></span></label></div>
                 </div>
                 <div id="user-empty" class="empty-state" aria-live="polite">
                     <div class="empty-icon" aria-hidden="false">&#128196;</div>
@@ -733,6 +751,20 @@
                         <tbody id="trades-body"></tbody>
                     </table>
                 </div>
+            </div>
+        </section>
+
+        <section id="page-test" class="page home-view" aria-labelledby="test-title">
+            <div class="home-heading"><div class="page-shell-heading"><h2 id="test-title">My trades</h2></div></div>
+            <section class="card figures-panel" aria-label="Test account figures"><div class="stats">
+                <div class="stat"><span class="k">Total profit</span><span class="v positive">$8.42</span></div><div class="stat"><span class="k">Current stake</span><span class="v">$24.00</span></div><div class="stat"><span class="k">Currently invested</span><span class="v">$18.75</span></div><div class="stat"><span class="k">Wallet balance</span><span class="v">$126.42</span></div>
+            </div></section>
+            <div class="home-grid">
+                <section class="card market-panel" aria-labelledby="test-market-title"><div class="section-heading-row panel-head market-heading-row"><h3 id="test-market-title">Today's market</h3><label class="trade-label-toggle"><span class="switch"><input id="test-show-trade-labels" type="checkbox" role="switch" checked autocomplete="off"><span class="slider"></span></span>Trade labels</label><a class="market-source" href="https://polymarket.com" target="_blank" rel="noopener">View on Polymarket ↗</a></div>
+                    <div class="market-embed-shell"><div class="polymarket-chart-frame" id="test-polymarket-host" role="region" aria-label="Test Bitcoin market probability chart"></div></div>
+                </section>
+                <section class="card trade-history-card activity-panel" aria-labelledby="test-activity-title"><div class="trade-history-heading panel-head"><h3 id="test-activity-title">Activity</h3><span class="trade-count" id="test-trade-count">6 trades</span></div><div class="activity-scroll test-activity-scroll" tabindex="0" role="region" aria-label="Test trade activity"><ul class="activity-list" id="test-activity-list"></ul></div></section>
+                <section class="card daily-pnl-card pnl-panel" aria-labelledby="test-pnl-title"><div class="daily-pnl-heading panel-head"><div><h3 id="test-pnl-title">Daily P&amp;L</h3><p>Finalized days only</p></div></div><div class="daily-pnl-list" id="test-daily-pnl-list" role="list" aria-label="Finalized daily profit and loss"></div></section>
             </div>
         </section>
 
@@ -1116,7 +1148,7 @@
       document.getElementById("original-refinement-style")?.setAttribute("media","all");
     })();
     </script>
-    <script src="/static/app.js?v=profile-r34"></script>
+    <script src="/static/app.js?v=test-preview-r4"></script>
 
     <!-- Site Footer (at end of body for sticky-bottom layout) -->
     <footer class="site-footer" role="contentinfo">

@@ -3136,8 +3136,25 @@ def account_trades(name: str, user: User = Depends(get_current_user)):
                         row = json.loads(line)
                     except ValueError:
                         continue
-                    if isinstance(row, dict) and row.get("dry_run") is True and row.get("market_date") == market_date:
-                        trades.append(_activity_record(row, name))
+                    if not isinstance(row, dict) or row.get("dry_run") is not True:
+                        continue
+                    try:
+                        source_day = datetime.fromisoformat(str(row.get("market_date", ""))).date()
+                        source_start, _ = _market_window_utc_for_date(datetime.combine(source_day, datetime.min.time()))
+                        active_day = datetime.fromisoformat(market_date).date()
+                        active_start, active_end = _market_window_utc_for_date(datetime.combine(active_day, datetime.min.time()))
+                        original_ts = datetime.fromisoformat(str(row.get("ts", "")).replace("Z", "+00:00"))
+                        if original_ts.tzinfo is None:
+                            original_ts = original_ts.replace(tzinfo=timezone.utc)
+                        offset = original_ts.astimezone(timezone.utc) - source_start
+                        if offset < timedelta(0) or offset >= (active_end - active_start):
+                            continue
+                        rebased = dict(row)
+                        rebased["ts"] = (active_start + offset).isoformat().replace("+00:00", "Z")
+                        rebased["market_date"] = market_date
+                        trades.append(_activity_record(rebased, name))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
         except FileNotFoundError:
             pass
     trades.sort(key=lambda rec: rec["_sort_ts"], reverse=True)
@@ -4138,6 +4155,7 @@ def root():
 @app.get("/user", response_class=HTMLResponse)
 @app.get("/profile", response_class=HTMLResponse)
 @app.get("/admin", response_class=HTMLResponse)
+@app.get("/test", response_class=HTMLResponse)
 def spa_paths():
     index_path = WEB_DIR / "index.html"
     try:
@@ -4147,6 +4165,18 @@ def spa_paths():
         )
     except Exception:
         return HTMLResponse("<h1>Volarithm</h1>")
+
+
+@app.get("/frontend-functional-preview.html", response_class=HTMLResponse)
+def functional_preview_page():
+    preview_path = WEB_DIR / "frontend-functional-preview.html"
+    try:
+        return HTMLResponse(
+            preview_path.read_text(encoding="utf-8"),
+            headers=_HTML_NO_STORE_HEADERS,
+        )
+    except Exception:
+        raise HTTPException(status_code=404, detail="Preview page not found")
 
 
 @app.get("/login", response_class=HTMLResponse)
