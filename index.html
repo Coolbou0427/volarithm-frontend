@@ -11,7 +11,7 @@
     <link id="original-style" rel="stylesheet" media="not all" href="/static/style-original.css?v=223fd77-recovered-r4" />
     <link id="original-refinement-style" rel="stylesheet" media="not all" href="/static/refinement-original.css?v=20261216-system-light-r6" />
     <link rel="stylesheet" href="/static/corner-style.css?v=20261216-square-fixed-9" />
-    <link rel="stylesheet" href="/static/chart-trades.css?v=7" />
+    <link rel="stylesheet" href="/static/chart-trades.css?v=10" />
     <!-- The live market chart is rendered from current data; Polymarket iframe is the fallback. -->
     <style>
         /* Prevent initial flash of the wrong page before JS routing runs */
@@ -118,7 +118,7 @@
         <div class="home-grid">
             <section class="card market-panel" aria-labelledby="market-title">
                 <div class="section-heading-row panel-head market-heading-row">
-                    <h3 id="market-title">Today's market</h3>
+                    <h3 id="market-title">Market chart</h3>
                     <label class="trade-label-toggle">
                         <span class="switch"><input id="show-trade-labels" type="checkbox" role="switch" checked autocomplete="off"><span class="slider"></span></span>
                         Trade labels
@@ -713,7 +713,7 @@
                 </div>
                 <div class="card market-overview-card" style="margin-bottom:16px; max-width: 1100px; margin-left:auto; margin-right:auto;">
                     <div class="section-heading-row market-heading-row">
-                        <div><span class="section-kicker">Live contract</span><h3>Today's Market</h3></div>
+                        <div><span class="section-kicker">Bitcoin up or down</span><h3>Market chart</h3></div>
                         <span class="market-source">Powered by Polymarket</span>
                     </div>
                     <div class="market-embed-shell" style="display: flex; justify-content: center; margin: 12px 0 8px;">
@@ -1148,7 +1148,7 @@
       document.getElementById("original-refinement-style")?.setAttribute("media","all");
     })();
     </script>
-    <script src="/static/app.js?v=test-preview-r4"></script>
+    <script src="/static/app.js?v=market-history-2"></script>
 
     <!-- Site Footer (at end of body for sticky-bottom layout) -->
     <footer class="site-footer" role="contentinfo">

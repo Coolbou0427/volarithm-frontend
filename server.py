@@ -63,7 +63,7 @@ if MODULE_ROOT and str(MODULE_ROOT) not in sys.path:
     sys.path.insert(0, str(MODULE_ROOT))
 from settings import get_default_stake  # type: ignore
 from time_utils import now_et, today_noon_et, ET, coinbase_spot_price  # type: ignore
-from price_feeds import btc_price_near, btc_spot_price_binance  # type: ignore
+from price_feeds import BINANCE, BINANCE_SYMBOL, btc_price_near, btc_spot_price_binance  # type: ignore
 from market_trading import resolve_bitcoin_updown_token_ids_for_date  # type: ignore
 from market_trading import clob_price  # reuse lightweight price helper (adjust if different source preferred)
 from market_trading import make_client  # validate session-key auth against CLOB
@@ -127,6 +127,8 @@ YAHOO_CRUMB_CACHE: Dict[str, Any] = {"crumb": None, "expires_at": 0.0}
 # there is no benefit in hitting the CLOB API more often than that.
 _CURRENT_PRICES_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0, "key": None}
 _BTC_CHANGE_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
+_BTC_DAY_CACHE: Dict[str, tuple[float, dict]] = {}
+_BTC_DAY_CACHE_LOCK = threading.Lock()
 _CURRENT_PRICES_TTL = 55.0  # seconds
 
 
@@ -2609,8 +2611,10 @@ def reorder_trading_accounts(payload: TradingReorderRequest, user: User = Depend
 
 
 @app.get("/api/trades/all")
-def all_trades(user: User = Depends(require_admin)):
+def all_trades(user: User = Depends(require_admin), market_date: Optional[str] = None,
+               cursor: Optional[str] = None):
     """Return combined recent trades across all accounts (admin only)."""
+    market_date = _activity_requested_date(market_date, cursor)
     trades = []
     excluded = {"chart_cache", "test", "performance_audit", "founders_launch", "ml_research_development"}
     for d in STATE.iterdir():
@@ -2621,12 +2625,8 @@ def all_trades(user: User = Depends(require_admin)):
         if name.lower() in excluded or name.startswith(".") or name.startswith("_"):
             continue
         ledger = d / "trades.jsonl"
-        recs = _read_jsonl(ledger, limit=5000)
-        for r in recs:
-            trades.append(_activity_record(r, d.name))
-    trades.sort(key=lambda rec: rec["_sort_ts"], reverse=True)
-    trades = [{key: value for key, value in rec.items() if key != "_sort_ts"} for rec in trades[:5000]]
-    return {"trades": trades}
+        trades.extend(_read_activity(ledger, d.name, market_date, 5000))
+    return _activity_response(trades, market_date, cursor, "*", 5000)
 
 
 def _parse_hist_csv(target_date: datetime):
@@ -3058,11 +3058,11 @@ def prices_for_day(date: str, user: User = Depends(get_current_user)):
 
 
 # --- Bot control and data ---
-def _read_jsonl(path: Path, limit: int = 1000):
+def _read_jsonl(path: Path, limit: Optional[int] = 1000, *, include_line: bool = False):
     out = []
     try:
         with open(path, "r", encoding="utf-8") as f:
-            for line in f:
+            for line_number, line in enumerate(f, 1):
                 line = (line or "").strip()
                 if not line:
                     continue
@@ -3070,12 +3070,12 @@ def _read_jsonl(path: Path, limit: int = 1000):
                     record = json.loads(line)
                     # Filter out trades that didn't actually execute
                     if _is_valid_trade(record):
-                        out.append(record)
+                        out.append((line_number, record) if include_line else record)
                 except Exception:
                     continue
     except FileNotFoundError:
         return []
-    return out[-limit:]
+    return out if limit is None else out[-limit:]
 
 def _is_valid_trade(record):
     """Return only canonical confirmed fills (plus redemptions)."""
@@ -3120,18 +3120,20 @@ def list_accounts(user: User = Depends(get_current_user)):
 
 
 @app.get("/api/account/{name}/trades")
-def account_trades(name: str, user: User = Depends(get_current_user)):
+def account_trades(name: str, user: User = Depends(get_current_user), market_date: Optional[str] = None,
+                   cursor: Optional[str] = None):
     if not user.is_admin and user.username != name:
         raise HTTPException(status_code=403, detail="Forbidden")
+    market_date = _activity_requested_date(market_date, cursor)
     ledger = STATE / name / "trades.jsonl"
-    trades = [_activity_record(record, name) for record in _read_jsonl(ledger, limit=50000)]
-    if name == "test":
+    trades = _read_activity(ledger, name, market_date, 50000)
+    if name == "test" and market_date is None:
         # Chart samples live outside the confirmed ledger and expire at market close.
         preview = STATE / "test" / "preview.jsonl"
-        market_date = _active_market_date().isoformat()
+        preview_date = _active_market_date().isoformat()
         try:
             with preview.open(encoding="utf-8") as rows:
-                for line in rows:
+                for line_number, line in enumerate(rows, 1):
                     try:
                         row = json.loads(line)
                     except ValueError:
@@ -3141,7 +3143,7 @@ def account_trades(name: str, user: User = Depends(get_current_user)):
                     try:
                         source_day = datetime.fromisoformat(str(row.get("market_date", ""))).date()
                         source_start, _ = _market_window_utc_for_date(datetime.combine(source_day, datetime.min.time()))
-                        active_day = datetime.fromisoformat(market_date).date()
+                        active_day = datetime.fromisoformat(preview_date).date()
                         active_start, active_end = _market_window_utc_for_date(datetime.combine(active_day, datetime.min.time()))
                         original_ts = datetime.fromisoformat(str(row.get("ts", "")).replace("Z", "+00:00"))
                         if original_ts.tzinfo is None:
@@ -3151,18 +3153,16 @@ def account_trades(name: str, user: User = Depends(get_current_user)):
                             continue
                         rebased = dict(row)
                         rebased["ts"] = (active_start + offset).isoformat().replace("+00:00", "Z")
-                        rebased["market_date"] = market_date
-                        trades.append(_activity_record(rebased, name))
+                        rebased["market_date"] = preview_date
+                        trades.append(_activity_record(rebased, name, f"preview:{line_number}"))
                     except (TypeError, ValueError, OverflowError):
                         continue
         except FileNotFoundError:
             pass
-    trades.sort(key=lambda rec: rec["_sort_ts"], reverse=True)
-    trades = [{key: value for key, value in rec.items() if key != "_sort_ts"} for rec in trades[:2000]]
-    return {"trades": trades}
+    return _activity_response(trades, market_date, cursor, name, 2000)
 
 
-def _activity_record(record: dict, account: str) -> dict:
+def _activity_record(record: dict, account: str, line_number=None) -> dict:
     timestamp = None
     time_source = "unknown"
     for field, source in (("ts", "execution"), ("execution_time", "execution"), ("recorded_at", "recorded")):
@@ -3183,7 +3183,96 @@ def _activity_record(record: dict, account: str) -> dict:
     row["ts"] = timestamp.isoformat().replace("+00:00", "Z") if timestamp else ""
     row["time_source"] = time_source
     row["_sort_ts"] = timestamp.timestamp() if timestamp and timestamp.year >= 1970 else 0
+    close_date = _activity_market_date(record, timestamp, time_source)
+    row["market_date"] = close_date
+    row["market_close_date"] = close_date
+    event_id = record.get("execution_event_id")
+    identity = [account, "execution", str(event_id)] if event_id else [account, "ledger", line_number, record]
+    row["fill_id"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return row
+
+
+def _activity_market_date(record: dict, timestamp: Optional[datetime], time_source: str) -> Optional[str]:
+    if not timestamp:
+        return None
+    timestamp_day = _market_date_for_ts(timestamp)
+    # A timestamp slug identifies the contract's opening instant. A ledger
+    # anchor identifies the opening calendar day in the market time zone.
+    slug_match = re.fullmatch(r"btc-updown-1d-(\d{10})", str(record.get("market_slug") or ""))
+    contract_day = None
+    if slug_match:
+        opening = datetime.fromtimestamp(int(slug_match[1]), timezone.utc).astimezone(ET)
+        if (opening.hour, opening.minute, opening.second) == (12, 0, 0):
+            contract_day = opening.date() + timedelta(days=1)
+    try:
+        anchor = date.fromisoformat(str(record.get("session_anchor") or ""))
+        anchor_day = anchor + timedelta(days=1)
+    except (ValueError, OverflowError):
+        anchor_day = None
+    if contract_day and anchor_day and contract_day != anchor_day:
+        return timestamp_day.isoformat()
+    # Execution times determine the boundary. A recorded-time fallback can
+    # arrive after close, so prefer the contract or its session anchor.
+    inferred_day = (contract_day or anchor_day) if time_source == "recorded" else None
+    return (inferred_day or timestamp_day).isoformat()
+
+
+def _activity_requested_date(market_date: Optional[str], cursor: Optional[str]) -> Optional[str]:
+    if market_date is None:
+        if cursor:
+            raise HTTPException(status_code=400, detail="A market date is required with a cursor")
+        return None
+    try:
+        day = date.fromisoformat(market_date)
+        if day.isoformat() != market_date or day > _active_market_date():
+            raise ValueError("Invalid market date")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid market date. Use YYYY-MM-DD")
+    return market_date
+
+
+def _read_activity(path: Path, account: str, market_date: Optional[str], recent_limit: int) -> List[dict]:
+    records = _read_jsonl(path, limit=None if market_date else recent_limit, include_line=True)
+    rows = (_activity_record(record, account, line) for line, record in records)
+    if market_date is None:
+        return list(rows)
+    return [row for row in rows if row["market_date"] == market_date
+            and str(row.get("event", "")).upper() in {"BUY_UP", "BUY_DOWN", "SELL_UP", "SELL_DOWN"}]
+
+
+def _activity_response(rows: List[dict], market_date: Optional[str], cursor: Optional[str],
+                       scope: str, recent_limit: int) -> dict:
+    def sort_key(row):
+        return row["_sort_ts"], row["fill_id"]
+
+    if market_date is None:
+        rows.sort(key=lambda row: row["_sort_ts"], reverse=True)
+        return {"trades": [{key: value for key, value in row.items() if key != "_sort_ts"}
+                           for row in rows[:recent_limit]]}
+    rows.sort(key=sort_key, reverse=True)
+    # Duplicate execution event IDs represent the same fill. Resolve them
+    # before applying the cursor so a duplicate cannot reappear on page two.
+    unique_by_id = {}
+    for row in rows:
+        unique_by_id.setdefault(row["fill_id"], row)
+    unique = list(unique_by_id.values())
+    if cursor:
+        try:
+            cursor_scope, cursor_date, ts, fill_id = json.loads(base64.urlsafe_b64decode(cursor))
+            if (cursor_scope != scope or cursor_date != market_date or not isinstance(ts, (float, int))
+                    or not math.isfinite(ts) or not re.fullmatch(r"[a-f0-9]{64}", fill_id)):
+                raise ValueError("Invalid cursor")
+        except (ValueError, TypeError, OverflowError):
+            raise HTTPException(status_code=400, detail="Invalid trade cursor")
+        unique = [row for row in unique if sort_key(row) < (ts, fill_id)]
+    page = unique[:500]
+    next_cursor = None
+    if len(unique) > len(page):
+        next_cursor = base64.urlsafe_b64encode(
+            json.dumps([scope, market_date, *sort_key(page[-1])]).encode()
+        ).decode()
+    return {"trades": [{key: value for key, value in row.items() if key != "_sort_ts"} for row in page],
+            "next_cursor": next_cursor}
 
 
 def _active_market_date():
@@ -3319,6 +3408,111 @@ def active_market(date: Optional[str] = None, user: User = Depends(get_current_u
         "close_utc": scheduled_close.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         "is_active": d == active_date,
     }
+
+
+@app.get("/api/market/btc-day")
+def market_btc_day(date: str, user: User = Depends(get_current_user)):
+    """Return BTC/USD spot history over the requested Polymarket session."""
+    try:
+        market_day = datetime.strptime(date, "%Y-%m-%d").date()
+        if market_day.isoformat() != date:
+            raise ValueError("Invalid date format")
+        noon = datetime.combine(market_day, datetime.min.time()).replace(hour=12)
+        scheduled_close = ET.localize(noon).astimezone(timezone.utc)
+        start, end = _market_window_utc_for_date(noon)
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="Invalid date. Use YYYY-MM-DD")
+    if market_day > _active_market_date():
+        raise HTTPException(status_code=400, detail="Future market dates are unavailable")
+
+    live = end < scheduled_close
+    now = time.monotonic()
+    with _BTC_DAY_CACHE_LOCK:
+        cached = _BTC_DAY_CACHE.get(date)
+        if cached and now < cached[0]:
+            return cached[1]
+
+    start_ms, end_ms = int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+    minute_ms = 60_000
+    completed = set()
+    values = {}
+    # Bound each request by the provider's maximum of 1,000 one-minute candles.
+    chunk_ms = 1000 * minute_ms
+    for chunk_start in range(start_ms, end_ms, chunk_ms):
+        chunk_end = min(chunk_start + chunk_ms, end_ms)
+        try:
+            response = requests.get(
+                f"{BINANCE}/api/v3/klines",
+                params={"symbol": BINANCE_SYMBOL, "interval": "1m", "startTime": chunk_start,
+                        "endTime": chunk_end - 1, "limit": 1000},
+                timeout=4,
+            )
+            response.raise_for_status()
+            rows = response.json()
+            if not isinstance(rows, list):
+                raise ValueError("Invalid Binance.US candles response")
+        except (requests.RequestException, ValueError) as exc:
+            if not values:
+                raise HTTPException(status_code=502, detail="Bitcoin spot history is temporarily unavailable") from exc
+            break
+
+        for row in rows:
+            try:
+                if not isinstance(row, list):
+                    continue
+                open_ms, close_ms = int(row[0]), int(row[6]) + 1
+                open_usd, close_usd = float(row[1]), float(row[4])
+            except (IndexError, TypeError, ValueError, OverflowError):
+                continue
+            if not (chunk_start <= open_ms < chunk_end and open_ms % minute_ms == 0
+                    and close_ms == open_ms + minute_ms):
+                continue
+            if open_ms == start_ms and math.isfinite(open_usd) and open_usd > 0:
+                values[open_ms] = open_usd
+            if close_ms <= end_ms and math.isfinite(close_usd) and close_usd > 0:
+                values[close_ms] = close_usd
+                completed.add(close_ms)
+
+    if live and values:
+        try:
+            quote = requests.get(
+                f"{BINANCE}/api/v3/ticker/price",
+                params={"symbol": BINANCE_SYMBOL},
+                timeout=2,
+            )
+            quote.raise_for_status()
+            usd = float(quote.json()["price"])
+            observed = int(time.time() * 1000)
+            if math.isfinite(usd) and usd > 0 and max(values) < observed < scheduled_close.timestamp() * 1000:
+                values[observed] = usd
+        except (requests.RequestException, KeyError, TypeError, ValueError):
+            pass
+
+    def utc_iso(dt: datetime) -> str:
+        return dt.isoformat().replace("+00:00", "Z")
+
+    coverage = "unavailable"
+    if values:
+        complete = start_ms in values and len(completed) == (end_ms - start_ms) // minute_ms
+        coverage = "complete" if complete else "partial"
+    result = {
+        "date": date,
+        "open_utc": utc_iso(start),
+        "close_utc": utc_iso(scheduled_close),
+        "source": "Binance.US BTC/USD spot",
+        "coverage": coverage,
+        "points": [
+            {"ts": utc_iso(datetime.fromtimestamp(ms / 1000, tz=timezone.utc)), "usd": usd}
+            for ms, usd in sorted(values.items())
+        ],
+    }
+    ttl = 20 if live else 3600 if coverage == "complete" else 60
+    with _BTC_DAY_CACHE_LOCK:
+        _BTC_DAY_CACHE.pop(date, None)
+        _BTC_DAY_CACHE[date] = (time.monotonic() + ttl, result)
+        if len(_BTC_DAY_CACHE) > 32:
+            del _BTC_DAY_CACHE[next(iter(_BTC_DAY_CACHE))]
+    return result
 
 
 @app.get("/api/market/btc-change")

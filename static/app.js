@@ -309,26 +309,27 @@ document.getElementById('test-fake-toggle')?.addEventListener('change',event=>{
     loadDailyPnl(account);
     updatePolymarketEmbed({showLoading:false,setupLive:true,allowFastPath:false});
 });
-function getTestPreviewData(){
+function getTestPreviewData(openingDay=''){
     const now=Date.now(),timeZone=userTimezone||browserTimezone;
     const local=tzParts(timeZone,new Date(now));
-    const today=new Date(Date.UTC(local.year,local.month-1,local.day));
-    const tomorrow=new Date(Date.UTC(local.year,local.month-1,local.day+1));
+    const currentDay=new Date(Date.UTC(local.year,local.month-1,local.day)).toISOString().slice(0,10);
+    const today=new Date(`${openingDay || currentDay}T12:00:00Z`);
+    const tomorrow=new Date(today.getTime()+86400000);
     const openMs=utcMsForWall(timeZone,today.getUTCFullYear(),today.getUTCMonth(),today.getUTCDate(),9);
     const closeMs=utcMsForWall(timeZone,tomorrow.getUTCFullYear(),tomorrow.getUTCMonth(),tomorrow.getUTCDate(),9);
     const date=`${today.getUTCFullYear()}-${String(today.getUTCMonth()+1).padStart(2,'0')}-${String(today.getUTCDate()).padStart(2,'0')}`;
     const cacheKey=`${timeZone}:${date}`;
-    if(testPreviewCache?.key===cacheKey)return testPreviewCache.data;
+    if(!openingDay&&testPreviewCache?.key===cacheKey)return testPreviewCache.data;
     const duration=closeMs-openMs;
     const clamp=n=>Math.max(0.08,Math.min(.92,n));
-    let seed=812731;const random=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296};
+    let seed=Number(date.replaceAll('-',''));const random=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296};
     const points=[];let value=.50,velocity=0;
     for(let i=0;i<=720;i++){
         const t=openMs+duration*i/720;
         velocity=velocity*.72+(random()-.5)*.045;
         const wave=Math.sin(i/17)*.0014+Math.sin(i/43)*.0009;
         value=clamp(value+velocity*.13+wave);
-        points.push({ts:new Date(t).toISOString(),up:value});
+        points.push({ts:new Date(t).toISOString(),up:value,usd:95000+(value-.5)*4800+Math.sin(i/50)*240});
     }
     // Six varied fills, including a tight pair to exercise label collisions and scrubbing.
     const fills=[
@@ -337,15 +338,15 @@ function getTestPreviewData(){
     ];
     const trades=fills.map(([fraction,event,size,price],index)=>({
         key:`test-preview-${date}-${index}`,ts:new Date(openMs+duration*fraction).toISOString(),event,size,price,
-        notional:size*price,dry_run:true
+        notional:size*price,dry_run:true,market_close_date:tomorrow.toISOString().slice(0,10)
     })).sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts));
-    const marketTitleDate=new Intl.DateTimeFormat(undefined,{month:'long',day:'numeric',timeZone}).format(new Date(openMs));
-    const active={date,is_active:true,open_utc:new Date(openMs).toISOString(),close_utc:new Date(closeMs).toISOString(),
-        market:{question:`Bitcoin Up or Down on ${marketTitleDate}?`,slug:`bitcoin-up-or-down-test-${date}`,closed:false}};
+    const marketTitleDate=new Intl.DateTimeFormat(undefined,{month:'long',day:'numeric',timeZone}).format(new Date(closeMs));
+    const active={date:tomorrow.toISOString().slice(0,10),active_date:shiftChartDay(currentDay,1),is_active:date===currentDay,open_utc:new Date(openMs).toISOString(),close_utc:new Date(closeMs).toISOString(),
+        market:{question:`Bitcoin Up or Down on ${marketTitleDate}?`,slug:`bitcoin-up-or-down-test-${date}`,closed:date!==currentDay}};
     const endPoint=points.at(-1)?.up??.5;
-    const data={date,openMs,closeMs,points,trades,active,prices:{up:{mid:endPoint},down:{mid:1-endPoint}},btcChange:{change:-428},stats:testPreviewStats,
+    const data={date,openMs,closeMs,points,trades,active,prices:{up:{mid:endPoint},down:{mid:1-endPoint}},btcChange:{change:points.at(-1).usd-points[0].usd},stats:testPreviewStats,
         dailyPnl:[{date,net:8.42,pnl_pct:7.1,trades:trades.length,accounts:1}]};
-    testPreviewCache={key:cacheKey,data};
+    if(!openingDay)testPreviewCache={key:cacheKey,data};
     return data;
 }
 function startTestPreviewDateUpdates(){
@@ -365,21 +366,39 @@ function startTestPreviewDateUpdates(){
         }
     },60000);
 }
+function renderDemoActivity(demo, page){
+    const isTestPage=page==='test';
+    const body=document.getElementById(isTestPage?'test-activity-list':'trades-body');
+    const count=document.getElementById(isTestPage?'test-trade-count':'trade-count');
+    const wrap=isTestPage?body?.closest('.activity-scroll'):document.getElementById('trades-wrap');
+    const empty=isTestPage?null:document.getElementById('user-empty');
+    const account=isTestPage?'test-preview':String(document.getElementById('user-account')?.value||'test');
+    const signature=`test-preview:${demo.date}`;
+    if(currentActivityAccount===account&&currentActivitySignature===signature&&body?.childElementCount){
+        currentActivityTrades=demo.trades;
+        return;
+    }
+    currentActivityAccount=account;
+    currentActivitySignature=signature;
+    currentActivityTrades=demo.trades;
+    linkActivity(null);
+    activityRows.clear();
+    if(body) renderActivity(body,demo.trades);
+    wrap?.classList.remove('hidden');
+    empty?.classList.add('hidden');
+    if(count) count.textContent=`${demo.trades.length} trades`;
+    document.querySelector(`${isTestPage?'#page-test':'#page-user'} .ym-graph-stage`)?.dispatchEvent(new Event('tradeschange'));
+}
 function renderTestPage(){
     startTestPreviewDateUpdates();
     const demo=getTestPreviewData();
-    currentActivityAccount='test-preview';
-    currentActivityTrades=demo.trades;
-    linkActivity(null);
-    activityRows.forEach((row,key)=>{if(key.startsWith('test-preview-'))activityRows.delete(key)});
-    renderActivity($('#test-activity-list'),demo.trades);
-    const count=$('#test-trade-count');if(count)count.textContent=`${demo.trades.length} trades`;
+    renderDemoActivity(demo,'test');
     const mainLabelToggle=document.getElementById('show-trade-labels');
     const testLabelToggle=document.getElementById('test-show-trade-labels');
     if(testLabelToggle)testLabelToggle.checked=mainLabelToggle?.checked??true;
     renderDailyPnlRows($('#test-daily-pnl-list'),demo.dailyPnl);
     const host=$('#test-polymarket-host');
-    renderLocalGraphCard(host,demo.active.market.slug,demo.active,{points:demo.points,open_utc:demo.active.open_utc,close_utc:demo.active.close_utc},demo.prices,demo.btcChange,true,{stageId:'test-ym-graph-stage',labelToggle:$('#test-show-trade-labels'),fullMarketWindow:true});
+    loadSelectedChart(host,true);
 }
 function syncTradeLabelToggles(source){
     const checked=source.checked;
@@ -931,7 +950,7 @@ function setMarketHostLoading(host){
             <div class="market-skel-graph"></div>
             <div class="market-skel-row"><div class="market-skel-pill w-16"></div><div class="market-skel-pill w-16"></div></div>
         </div>
-        <span class="sr-only" role="status">Loading today’s market</span>
+        <span class="sr-only" role="status">Loading market chart</span>
     `;
 }
 
@@ -1172,25 +1191,297 @@ function renderPredictionMarketCard(host, slug, payload){
 const tradeLabelToggle = document.getElementById('show-trade-labels');
 tradeLabelToggle?.addEventListener('change',event=>syncTradeLabelToggles(event.currentTarget));
 
+const chartStates = new WeakMap();
+const chartSeries = new Map();
+const btcCurrency = new Intl.NumberFormat(undefined,{style:'currency',currency:'USD',maximumFractionDigits:0});
+const chartDayLabel = new Intl.DateTimeFormat(undefined,{timeZone:'UTC',month:'short',day:'numeric',year:'numeric'});
+function shiftChartDay(date,offset){
+    return new Date(Date.parse(date+'T12:00:00Z')+offset*86400000).toISOString().slice(0,10);
+}
+function marketChartState(host){
+    if(!chartStates.has(host)) chartStates.set(host,{selectedDate:null,mode:'polymarket',selectedTrade:null});
+    return chartStates.get(host);
+}
+function chartIsDemo(host){
+    return host.id==='test-polymarket-host' || (isAdmin && testFakeDataEnabled && isTestAccount($('#user-account')?.value));
+}
+function useSelectedChart(host){
+    const state=marketChartState(host);
+    return Boolean(state.selectedDate || state.mode==='bitcoin' || chartIsDemo(host));
+}
+function renderChartControls(host,active){
+    const state=marketChartState(host);
+    const shell=host.parentElement;
+    if(!state.datePicker){
+        shell.classList.add('market-chart-layout');
+        const header=document.createElement('div');
+        header.className='market-session-controls';
+        header.innerHTML='<select aria-label="Market day" tabindex="-1"></select><input type="date" aria-label="Market opening date" tabindex="-1" class="market-calendar-anchor">';
+        const footer=document.createElement('div');
+        footer.className='market-series-switch';
+        footer.setAttribute('role','group');
+        footer.setAttribute('aria-label','Chart type');
+        footer.innerHTML='<button type="button" data-series="polymarket">Polymarket</button><button type="button" data-series="bitcoin">Bitcoin</button>';
+        state.datePicker=header.querySelector('select');
+        state.calendar=header.querySelector('input');
+        state.rebuildDays=enhanceSelect(state.datePicker);
+        const dropdown=header.querySelector('.app-select');
+        const trigger=dropdown.querySelector('button');
+        state.trigger=trigger;
+        state.seriesButtons=[...footer.querySelectorAll('button')];
+        state.datePicker.onchange=()=>{
+            const date=state.datePicker.value;
+            if(date!=='calendar') return selectChartDay(host,date || null);
+            // Keep the selected market if the calendar is dismissed.
+            state.datePicker.value=state.selectedDate || '';
+            const calendar=state.calendar;
+            calendar.value=shiftChartDay(state.selectedDate || state.activeDate,-1);
+            queueMicrotask(()=>{
+                try {
+                    if(calendar.showPicker){
+                        calendar.showPicker();
+                        return;
+                    }
+                } catch { /* Fall back to editing the date in the same space. */ }
+                calendar.classList.remove('market-calendar-anchor');
+                dropdown.hidden=true;
+                calendar.focus();
+            });
+        };
+        const closeCalendar=()=>{
+            state.calendar.classList.add('market-calendar-anchor');
+            dropdown.hidden=false;
+        };
+        state.calendar.onblur=closeCalendar;
+        state.calendar.onkeydown=event=>{
+            if(event.key==='Escape'){closeCalendar();trigger.focus();}
+        };
+        state.calendar.onchange=()=>{
+            const date=state.calendar.value;
+            if(!date || !state.calendar.validity.valid) return;
+            closeCalendar();
+            trigger.focus();
+            selectChartDay(host,shiftChartDay(date,1));
+        };
+        if(host.id==='test-polymarket-host'){
+            host.addEventListener('click',event=>{
+                if(event.target.closest('.market-retry')) loadSelectedChart(host,true);
+            });
+        }
+        for(const button of state.seriesButtons){
+            button.onclick=()=>{
+                if(state.mode===button.dataset.series) return;
+                state.mode=button.dataset.series;
+                selectChartDay(host,state.selectedDate,state.selectedTrade);
+            };
+        }
+        const heading=shell.parentElement.querySelector('.market-heading-row h3');
+        heading.classList.add('market-heading-label');
+        heading.textContent='Market chart';
+        heading.after(header);
+        shell.append(footer);
+    }
+    state.activeDate=active?.active_date || (active?.is_active!==false ? active?.date : null) || state.activeDate;
+    // A live refresh must not replace the menu while someone is using it.
+    const dayKey=`${state.activeDate}/${state.selectedDate}`;
+    if(state.dayKey!==dayKey){
+        state.dayKey=dayKey;
+        const days=state.activeDate ? Array.from({length:7},(_,i)=>shiftChartDay(state.activeDate,-i-1)) : [];
+        if(state.selectedDate && !days.includes(state.selectedDate)) days.push(state.selectedDate);
+        const options=[new Option('Today’s market','')];
+        if(state.activeDate){
+            state.calendar.max=shiftChartDay(state.activeDate,-1);
+            options.push(new Option('Choose opening date…','calendar'));
+        }
+        for(const date of days){
+            const open=new Date(shiftChartDay(date,-1)+'T12:00:00Z');
+            const close=new Date(date+'T12:00:00Z');
+            options.push(new Option(chartDayLabel.formatRange(open,close),date));
+        }
+        state.datePicker.replaceChildren(...options);
+        state.datePicker.value=state.selectedDate || '';
+        state.rebuildDays();
+        state.trigger.setAttribute('aria-label',`Market day, ${state.datePicker.selectedOptions[0].textContent}`);
+    }
+    for(const button of state.seriesButtons) button.setAttribute('aria-pressed',String(state.mode===button.dataset.series));
+}
+async function selectChartDay(host,date,tradeKey=null){
+    if(!host) return;
+    const state=marketChartState(host);
+    state.selectedDate=date && date!==state.activeDate ? date : null;
+    state.selectedTrade=tradeKey;
+    state.controller?.abort();
+    renderChartControls(host);
+    if(host.id==='test-polymarket-host' || useSelectedChart(host)){
+        if(host.id==='polymarket-embed-host') stopMarketLiveUpdates();
+        return loadSelectedChart(host,true);
+    }
+    return updateLegacyPolymarketEmbed({showLoading:true});
+}
+async function sessionSeries(active,mode,request){
+    const key=`${active.date}:${mode}`;
+    const cached=chartSeries.get(key);
+    if(cached && cached.live===active.is_active &&
+        Date.now()-cached.at < (active.is_active ? MARKET_LIVE_REFRESH_MS/2 : 300000)) return cached.series;
+    const path=mode==='bitcoin'?'market/btc-day':'prices/day';
+    const series=await request(`/api/${path}?date=${encodeURIComponent(active.date)}`);
+    if(series.date!==active.date) throw new Error('Wrong market day');
+    if(series.points?.length){
+        chartSeries.set(key,{series,at:Date.now(),live:active.is_active});
+        if(chartSeries.size>24) chartSeries.delete(chartSeries.keys().next().value);
+    }
+    return series;
+}
+function closingOdds(series){
+    const end=series.points?.at(-1);
+    return {up:{mid:end?.up},down:{mid:end?.down}};
+}
+async function chartComparison(active,bitcoin,request){
+    if(bitcoin){
+        if(active.is_active){
+            const quote=await request('/api/prices/current').catch(()=>null);
+            if(quote?.date===active.date && currentLooksUsable(quote)) return quote;
+        }
+        return closingOdds(await sessionSeries(active,'polymarket',request));
+    }
+    const history=await sessionSeries(active,'bitcoin',request);
+    const first=history.points?.[0], last=history.points?.at(-1);
+    // A partial history may start late or end early. Only compare actual session endpoints.
+    if(!Number.isFinite(first?.usd) || !Number.isFinite(last?.usd) ||
+        Date.parse(first.ts)!==Date.parse(history.open_utc) ||
+        Date.parse(last.ts)!==Date.parse(history.close_utc)) return null;
+    return {change:last.usd-first.usd};
+}
+async function loadSelectedChart(host,showLoading=false){
+    if(!host) return;
+    const state=marketChartState(host);
+    const {selectedDate,mode}=state;
+    const isTest=host.id==='test-polymarket-host';
+    const demoMode=chartIsDemo(host);
+    const account=isTest?'test-preview':$('#user-account')?.value;
+    const scope=JSON.stringify([demoMode,account,selectedDate,mode]);
+    if(!showLoading && state.controller && state.scope===scope) return;
+    state.controller?.abort();
+    const controller=new AbortController();
+    state.controller=controller;
+    state.scope=scope;
+    const {signal}=controller;
+    const bitcoin=mode==='bitcoin';
+    const request=async(url)=>{
+        const result=await fetch(url,{headers:authHeaders(),signal,cache:'no-store'});
+        if(!result.ok) throw new Error(`Market request failed (${result.status})`);
+        return result.json();
+    };
+    if(showLoading){
+        renderChartControls(host);
+        setMarketHostLoading(host);
+    }
+    try{
+        let active,series,prices,btcChange,trades,comparison;
+        let fillsUnavailable=false;
+        if(demoMode){
+            const demo=getTestPreviewData(selectedDate ? shiftChartDay(selectedDate,-1) : '');
+            active=demo.active;
+            series={points:demo.points,source:bitcoin?'Demo BTC/USD':null};
+            prices=demo.prices;
+            btcChange=demo.btcChange;
+            trades=demo.trades;
+            renderDemoActivity(demo,isTest?'test':'user');
+        }else{
+            active=await request('/api/active-market'+(selectedDate ? '?date='+encodeURIComponent(selectedDate) : '')).catch(error=>{
+                if(!bitcoin || signal.aborted) throw error;
+                const et=tzParts('America/New_York',new Date());
+                const today=new Date(Date.UTC(et.year,et.month-1,et.day)).toISOString().slice(0,10);
+                const activeDate=shiftChartDay(today,et.hour>=12 ? 1 : 0);
+                const date=selectedDate || activeDate;
+                return {date,active_date:activeDate,is_active:date===activeDate,market:{title:'Bitcoin spot price'}};
+            });
+            // The secondary price feed can be slow or offline. Let the main plot render independently.
+            comparison=chartComparison(active,bitcoin,request).catch(()=>null);
+            series=await sessionSeries(active,mode,request);
+            if(!bitcoin) prices=closingOdds(series);
+            active={...active,open_utc:series.open_utc || active.open_utc,close_utc:series.close_utc || active.close_utc};
+            if(!bitcoin) active.market={...active.market,historySource:series.history_source};
+            try{
+                trades=await loadChartTradeSession(active.date,signal);
+            }catch(error){
+                if(signal.aborted) throw error;
+                trades=[];
+                fillsUnavailable=true;
+            }
+        }
+        if(signal.aborted || demoMode!==chartIsDemo(host) || (!isTest && account!==$('#user-account')?.value)) return;
+        renderChartControls(host,active);
+        if(!series.points?.length) throw new Error('No market history available');
+        const slug=active.market?.slug;
+        if(!slug && !bitcoin) throw new Error('No market history available');
+        renderLocalGraphCard(host,slug,active,series,prices,btcChange,active.is_active,{
+            selectedChart:true,bitcoin,trades,comparison,fullMarketWindow:demoMode || !active.is_active,
+            stageId:isTest?'test-ym-graph-stage':undefined,
+            labelToggle:document.getElementById(isTest?'test-show-trade-labels':'show-trade-labels')
+        });
+        if(fillsUnavailable){
+            const status=document.createElement('p');
+            status.className='market-trade-status';
+            status.setAttribute('role','status');
+            status.textContent='Trade markers are temporarily unavailable.';
+            host.append(status);
+        }
+    }catch(error){
+        if(!signal.aborted) setMarketError(host,error.message==='No market history available' ? error.message : 'Chart data is temporarily unavailable.');
+    }finally{
+        if(state.controller===controller){
+            state.controller=null;
+            clearMarketLoadingState(host);
+            if(!signal.aborted && !selectedDate && !isTest && !marketLiveTimer && $('#page-user')?.classList.contains('active')){
+                marketLiveTimer=setInterval(()=>updateLegacyPolymarketEmbed({showLoading:false,setupLive:false}),MARKET_LIVE_REFRESH_MS);
+            }
+        }
+    }
+}
+
 function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, livePrice=true, options={}){
+    if(!options.selectedChart && useSelectedChart(host)) return;
+    renderChartControls(host,active);
+    const bitcoin=options.bitcoin;
     const originalLayout = document.documentElement.dataset.layout === 'original';
-    const title = String(active?.market?.question || active?.market?.title || slug || "Today's market").trim();
-    const marketUrl = `https://polymarket.com/event/${encodeURIComponent(slug)}`;
-    const downMid = normalizedMid(prices,'down');
-    const upMid = normalizedMid(prices,'up') ?? (downMid === null ? null : 1 - downMid);
-    if (!Number.isFinite(upMid)) {
+    const title = bitcoin
+        ? 'Bitcoin · USD'
+        : String(active?.market?.question || active?.market?.title || slug || 'Daily market').trim();
+    const marketUrl = slug ? `https://polymarket.com/event/${encodeURIComponent(slug)}` : 'https://polymarket.com';
+    function chancePercent(quote){
+        const down=normalizedMid(quote,'down');
+        const up=normalizedMid(quote,'up') ?? (down===null ? null : 1-down);
+        return up!==null && up>=0 && up<=1 ? up*100 : null;
+    }
+    const upPct=chancePercent(prices);
+    if (!bitcoin && upPct===null) {
         throw new Error('Missing or invalid up.mid price');
     }
-    const upPct = Math.max(0, Math.min(100, upMid > 1 ? upMid : (upMid * 100)));
-    const rawBtcMove = toFiniteNumber(btcChange?.change);
-    const hasBtcMove = rawBtcMove !== null;
-    const btcMoveAmount = hasBtcMove ? `$${Math.abs(rawBtcMove).toLocaleString(undefined, {maximumFractionDigits:0})}` : '';
-    const btcDirection = rawBtcMove < 0 ? 'down' : 'up';
-    const btcMoveText = hasBtcMove
-        ? originalLayout
-            ? `BTC ${rawBtcMove >= 0 ? '+' : '-'}${btcMoveAmount}`
-            : `<span class="ym-btc-label" aria-hidden="true">BTC</span><svg class="ym-btc-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5.5 8.5 10 4l4.5 4.5" /></svg><span>${btcMoveAmount}</span>`
-        : 'BTC move unavailable';
+    function renderComparison(target,quote){
+        if(bitcoin){
+            const chance=chancePercent(quote);
+            target.textContent=chance===null ? 'UP —' : `${chance.toFixed(0)}% chance`;
+            target.setAttribute('aria-label',chance===null ? 'UP probability unavailable' : `${chance.toFixed(0)}% chance of UP on Polymarket`);
+            return;
+        }
+        const move=quote?.market_date && quote.market_date!==active.date ? null : toFiniteNumber(quote?.change);
+        if(move===null){
+            target.textContent='BTC —';
+            target.setAttribute('aria-label','Bitcoin change unavailable');
+            return;
+        }
+        const amount=btcCurrency.format(Math.abs(move));
+        target.classList.toggle('neg',move<0);
+        target.classList.toggle('pos',move>0);
+        target.setAttribute('aria-label',`Bitcoin ${move<0?'down':move>0?'up':'unchanged'} ${amount}`);
+        if(originalLayout || !move){
+            target.textContent=`BTC ${move<0?'-':move>0?'+':''}${amount}`;
+        }else{
+            target.innerHTML='<span class="ym-btc-label" aria-hidden="true">BTC</span><svg class="ym-btc-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5.5 8.5 10 4l4.5 4.5" /></svg>';
+            target.append(amount);
+        }
+    }
 
     const pts = Array.isArray(daySeries?.points) ? daySeries.points : [];
     const safeTitle = title.replace(/[&<>"']/g, (char)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -1201,6 +1492,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         .map((p)=>{
             const ts = String(p?.ts || '');
             const t = Date.parse(ts);
+            if(bitcoin) return {ts,t,up:toFiniteNumber(p?.usd)};
             const upRaw = toFiniteNumber(p?.up);
             const downRaw = toFiniteNumber(p?.down);
             let up = upRaw;
@@ -1221,13 +1513,18 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
     const PAD_T = 12;
     const PAD_B = 26;
     const PAD_L = 8;
-    const PAD_R = 58;
+    const PAD_R = bitcoin ? 80 : 58;
     const experimentalChart = document.documentElement.dataset.layout === 'experimental';
-    const minY = 0;
-    const maxY = 100;
+    const btcValues=bitcoin ? normalized.map(point=>point.up) : [];
+    const low=btcValues.length ? Math.min(...btcValues) : 0;
+    const high=btcValues.length ? Math.max(...btcValues) : 100;
+    const step=bitcoin ? 10**Math.floor(Math.log10(Math.max(20,(high-low)/3))) : 25;
+    const minY = bitcoin ? Math.floor(low/step)*step-step : 0;
+    const maxY = bitcoin ? Math.ceil(high/step)*step+step : 100;
     const n = normalized.length;
     const pctValue = (v)=> {
         const p = Number(v);
+        if(bitcoin) return p;
         if (!Number.isFinite(p)) return 0;
         return Math.max(0, Math.min(100, p > 1 ? p : (p * 100)));
     };
@@ -1282,13 +1579,15 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             const ratio = (t - startMs) / Math.max(1, endMs - startMs);
             return PAD_L + ratio * (W - PAD_L - PAD_R);
         };
-        const path = m ? data.map((p, i)=>`${i===0?'M':'L'}${xForTs(p.t)},${toY(p.up)}`).join(' ') : '';
+        const gapLimit = daySeries.source==='Demo BTC/USD' ? 130000 : 90000;
+        const path = m ? data.map((p, i)=>`${i===0 || (bitcoin && p.t-data[i-1].t>gapLimit)?'M':'L'}${xForTs(p.t)},${toY(p.up)}`).join(' ') : '';
         const lastX = m ? xForTs(data[m - 1].t) : xForTs(endMs);
         const lastY = m ? toY(data[m - 1].up) : toY(upPct);
-        const yTicks = experimentalChart ? [100,75,50,25,0] : [100,80,60,40,20,0];
+        const yTicks = bitcoin ? Array.from({length:5},(_,i)=>maxY-i*(maxY-minY)/4) : experimentalChart ? [100,75,50,25,0] : [100,80,60,40,20,0];
+        const tickValue=value=>bitcoin ? btcCurrency.format(value) : value+'%';
         const gridMarkup = yTicks.map((value)=>`<line x1="${PAD_L}" y1="${toY(value)}" x2="${W-PAD_R}" y2="${toY(value)}" class="ym-grid${experimentalChart&&value===50?' ym-grid-mid':''}"></line>`).join('');
-        const svgYLabels = experimentalChart ? '' : yTicks.map((value)=>`<text x="${W-PAD_R+8}" y="${toY(value)+4}" class="ym-ylabel">${value}%</text>`).join('');
-        const htmlYLabels = experimentalChart ? `<div class="ym-ylabels" aria-hidden="true">${yTicks.map((value)=>`<span style="top:${(toY(value)/H)*100}%">${value}%</span>`).join('')}</div>` : '';
+        const svgYLabels = experimentalChart ? '' : yTicks.map((value)=>`<text x="${W-PAD_R+8}" y="${toY(value)+4}" class="ym-ylabel">${tickValue(value)}</text>`).join('');
+        const htmlYLabels = experimentalChart ? `<div class="ym-ylabels" aria-hidden="true">${yTicks.map((value)=>`<span style="top:${(toY(value)/H)*100}%">${tickValue(value)}</span>`).join('')}</div>` : '';
         const tickRatios = [0, .375, .75, 1];
         const ticks = tickRatios.map((r)=>{
             const ts = startMs + r * (endMs - startMs);
@@ -1296,7 +1595,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         });
         return `
             <div class="ym-graph-stage" id="${options.stageId || 'ym-graph-stage'}">
-                <svg class="ym-graph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Market probability graph">
+                <svg class="ym-graph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="${bitcoin?'Bitcoin spot price graph':'Market probability graph'}">
                     ${gridMarkup}
                     ${path ? `<path d="${path}" class="ym-line up"></path>` : ''}
                     ${svgYLabels}
@@ -1312,7 +1611,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             <div class="ym-xlabels">
                 ${experimentalChart ? ticks.map((tick,i)=>`<span style="left:${tickRatios[i]*100}%">${tick}</span>`).join('') : ticks.map((tick)=>`<span>${tick}</span>`).join('')}
             </div>
-            <div class="ym-market-foot"><span>${active?.market?.historySource === 'local' && normalized.length ? `Partial history since ${footerTime.format(normalized[0].t)}` : active?.market?.historySource === 'polymarket-stale' ? 'History refresh delayed · showing saved observations' : `Daily market · closes ${footerTime.format(closeMs)}`}</span><span class="ym-market-state">${active?.market?.closed ? 'Market closed' : 'Market open'}</span></div>
+            <div class="ym-market-foot"><span>${bitcoin ? 'Bitcoin spot · USD'+(daySeries.coverage==='partial'?' · Partial history':'') : active?.market?.historySource === 'local' && normalized.length ? `Partial history since ${footerTime.format(normalized[0].t)}` : active?.market?.historySource === 'polymarket-stale' ? 'History refresh delayed · showing saved observations' : `Daily market · closes ${footerTime.format(closeMs)}`}</span><span class="ym-market-state">${active?.is_active===false || active?.market?.closed ? 'Market closed' : 'Market open'}</span></div>
         `;
     }
 
@@ -1327,10 +1626,10 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             <div class="ym-topline">
                 <div class="ym-legend">
                     <span class="ym-dot"></span>
-                    <span class="ym-main" id="ym-main">${upPct.toFixed(0)}% chance</span>
+                    <span class="ym-main" id="ym-main"></span>
                     <span class="ym-delta hidden" id="ym-delta"></span>
                 </div>
-                <span class="ym-btc-move ${hasBtcMove && rawBtcMove < 0 ? 'neg' : 'pos'}" ${hasBtcMove ? `aria-label="Bitcoin ${btcDirection} ${btcMoveAmount}"` : ''}>${btcMoveText}</span>
+                <span class="ym-comparison ${bitcoin?'ym-up-chance':'ym-btc-move'}"></span>
             </div>
             <div class="ym-graph-wrap" id="ym-graph-wrap"></div>
         </div>
@@ -1339,6 +1638,14 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
     const graphWrap = host.querySelector('#ym-graph-wrap');
     const main = host.querySelector('#ym-main');
     const deltaEl = host.querySelector('#ym-delta');
+    const comparison=host.querySelector('.ym-comparison');
+    if(options.comparison){
+        options.comparison.then(quote=>{
+            if(host.contains(comparison)) renderComparison(comparison,quote);
+        });
+    }else{
+        renderComparison(comparison,bitcoin?prices:btcChange);
+    }
 
     function bindHover(data, bounds){
         const stage = graphWrap?.querySelector(`#${options.stageId || 'ym-graph-stage'}`);
@@ -1361,14 +1668,14 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         // Always anchor to the displayed UP curve, including fills of DOWN shares.
         function drawTrades(){
             if (!stage.isConnected) return;
-            const previous = linkedTradeKey;
+            const previous = marketChartState(host).selectedTrade || linkedTradeKey;
             hideHover();
             overlay.replaceChildren();
             markers.clear();
             const width = stage.clientWidth;
             if (!width) return;
             let i = 0;
-            for (const trade of [...currentActivityTrades].reverse()){
+            for (const trade of [...(options.trades || currentActivityTrades)].sort((a,b)=>Date.parse(a.ts)-Date.parse(b.ts))){
                 const t = Date.parse(trade.ts);
                 if (!Number.isFinite(t) || t < startMs || t > endMs || t >= closeMs) continue;
                 const match = /^(BUY|SELL)_(UP|DOWN)$/i.exec(trade.event);
@@ -1380,6 +1687,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
                 if (trade.session_anchor && trade.session_anchor !== sessionDay) continue;
                 while (i+1 < data.length && data[i+1].t <= t) i++;
                 const a = data[i], b = data[i+1] || a;
+                if(bitcoin && (t<a.t || (a===b && t>a.t) || (b.t-a.t>(daySeries.source==='Demo BTC/USD' ? 130000 : 90000) && t!==a.t))) continue;
                 const fraction = b.t === a.t ? 0 : Math.max(0,(t-a.t)/(b.t-a.t));
                 const y = (toY(a.up) + fraction * (toY(b.up)-toY(a.up)))/H;
                 const x = xRatio(t);
@@ -1494,7 +1802,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             if (item === selected) return;
             clearTrade();
             selected = item;
-            const {trade,display,pin,tag,leader,index,cluster,cx,cy,y,below} = item;
+            const {trade,display,pin,tag,leader,index,cluster,cy,y,below} = item;
             pin.classList.add('linked');
             linkActivity(trade.key,reveal);
             line.classList.add('hidden');
@@ -1513,13 +1821,39 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             if (currentActivityAccount === '*' && trade.account) tip.append(tradeText('fill-owner',trade.account));
             tip.classList.add('ym-fill-details');
             tip.classList.remove('hidden');
-            const half = tip.offsetWidth/2 + 4;
             const w = stage.clientWidth, h = stage.clientHeight, height = tip.offsetHeight;
-            tip.style.left = Math.max(half,Math.min(w-half,cx)) + 'px';
-            const aboveY = Math.min(cy-18,y*h-14) - height;
-            const belowY = Math.max(cy+18,y*h+14);
-            const top = (below && aboveY >= 4) || belowY + height > h-4 ? aboveY : belowY;
-            tip.style.top = Math.max(4,Math.min(h-height-4,top)) + 'px';
+            const half = tip.offsetWidth / 2 + 4;
+            // The label can move away from its pin in a cluster. Anchor to the pin.
+            const center = Math.max(half, Math.min(w - half, item.x * w));
+            const aboveY = Math.min(cy - 20, y * h - 14) - height;
+            const belowY = Math.max(cy + 20, y * h + 14);
+            const occupied = [];
+            for (const marker of markers.values()){
+                const pinX = marker.x * w, pinY = marker.y * h;
+                const radius = marker.tag ? marker.tag.offsetWidth / 2 : 0;
+                // Include the entire connector between a spread label and its pin.
+                if (Math.max(pinX + 8, marker.cx + radius) < center - half ||
+                    Math.min(pinX - 8, marker.cx - radius) > center + half) continue;
+                occupied.push({
+                    top: Math.min(marker.cy - 12, pinY - 8) - 6,
+                    bottom: Math.max(marker.cy + 12, pinY + 8) + 6
+                });
+            }
+            const preferred = below ? belowY : aboveY;
+            const candidates = [aboveY, belowY, 4, h - height - 4];
+            let bestTop = 4, bestScore = Infinity;
+            for (const candidate of candidates){
+                const top = Math.max(4, Math.min(h - height - 4, candidate));
+                const overlap = occupied.reduce((sum, area) => sum +
+                    Math.max(0, Math.min(top + height, area.bottom) - Math.max(top, area.top)), 0);
+                const score = overlap * h + Math.abs(top - preferred);
+                if (score < bestScore){
+                    bestScore = score;
+                    bestTop = top;
+                }
+            }
+            tip.style.left = center + 'px';
+            tip.style.top = bestTop + 'px';
             tip.style.bottom = 'auto';
         }
         function hitTrade(cursor,py,rect){
@@ -1593,7 +1927,7 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
             dot.style.left = `${px}px`;
             dot.style.top = `${py}px`;
             const halfWidth = Math.min(116,rect.width/2);
-            tip.textContent = `${stamp}  ${upValue.toFixed(2)}%`;
+            tip.textContent = `${stamp}  ${bitcoin ? btcCurrency.format(upValue) : upValue.toFixed(2)+'%'}`;
             tip.style.left = `${Math.max(halfWidth,Math.min(rect.width-halfWidth,px))}px`;
             tip.style.transform = 'translateX(-50%)';
             tip.style.top = `8px`;
@@ -1647,10 +1981,14 @@ function renderLocalGraphCard(host, slug, active, daySeries, prices, btcChange, 
         const last = data.length ? pctValue(data[data.length-1].up) : upPct;
         const openingPoint = data.length > 1 && data[0].t <= ranged.startMs + 2 * 60 * 1000 ? data[0] : null;
         const dlt = openingPoint ? last - pctValue(openingPoint.up) : null;
-        if (main) main.textContent = originalLayout ? `Up ${last.toFixed(0)}% chance` : `${last.toFixed(0)}% chance`;
+        if (main) main.textContent = bitcoin ? (data.length ? btcCurrency.format(last) : 'Price unavailable') : originalLayout ? `Up ${last.toFixed(0)}% chance` : `${last.toFixed(0)}% chance`;
         if (deltaEl){
             deltaEl.textContent = dlt === null ? '' : experimentalChart ? `${dlt < 0 ? '↘' : '↗'} ${dlt >= 0 ? '+' : ''}${dlt.toFixed(1)}%` : originalLayout ? `${dlt >= 0 ? '+' : ''}${dlt.toFixed(1)}%` : `${dlt >= 0 ? '+' : ''}${dlt.toFixed(1)} pp since open`;
             if(dlt!==null) deltaEl.setAttribute('aria-label',`${Math.abs(dlt).toFixed(1)} percentage point ${dlt<0?'decrease':'increase'} since market open`);
+            if(bitcoin && dlt!==null){
+                deltaEl.textContent=`${dlt<0?'−':'+'}${btcCurrency.format(Math.abs(dlt))}`;
+                deltaEl.setAttribute('aria-label',`${btcCurrency.format(Math.abs(dlt))} ${dlt<0?'decrease':'increase'} since market open`);
+            }
             deltaEl.classList.toggle('hidden', dlt === null);
             deltaEl.classList.toggle('pos', dlt !== null && dlt >= 0);
             deltaEl.classList.toggle('neg', dlt !== null && dlt < 0);
@@ -1691,7 +2029,7 @@ async function fetchLocalMarketSeries(active, slug){
     if(currentLooksUsable(quickCur)){
         const quoteActive=applyGammaEventToActive(active,null,slug);
         const host=document.getElementById('polymarket-embed-host');
-        if(host && host.dataset.marketLoading !== '1'){renderLocalGraphCard(host,slug,quoteActive,marketSeriesCache?.merged || {points:[]},quickCur,marketSeriesCache?.btcChange,true);clearMarketLoadingState(host);}
+        if(host && !useSelectedChart(host) && host.dataset.marketLoading !== '1'){renderLocalGraphCard(host,slug,quoteActive,marketSeriesCache?.merged || {points:[]},quickCur,marketSeriesCache?.btcChange,true);clearMarketLoadingState(host);}
     }
     const [dayResp,gammaEvent,btcChangeResp]=await Promise.all([dayPromise,gammaPromise,btcPromise]);
     const day=dayResp?.ok?await dayResp.json().catch(()=>({})):{};
@@ -1738,6 +2076,9 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
     const showLoading = opts.showLoading !== false;
     const setupLive = opts.setupLive !== false;
     const allowFastPath = opts.allowFastPath !== false;
+    const chartHost=document.getElementById('polymarket-embed-host');
+    if(chartHost && useSelectedChart(chartHost)) return loadSelectedChart(chartHost,showLoading);
+    if(chartHost) marketChartState(chartHost).controller?.abort();
     if (marketEmbedInFlight && !showLoading){
         marketEmbedQueuedOptions=opts;
         return;
@@ -1763,19 +2104,6 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
             clearMarketLoadingState(host);
         }
 
-        const selectedAccount=document.getElementById('user-account')?.value;
-        if(isAdmin&&isTestAccount(selectedAccount)&&testFakeDataEnabled){
-            const demo=getTestPreviewData();
-            renderLocalGraphCard(host,demo.active.market.slug,demo.active,
-                {points:demo.points,open_utc:demo.active.open_utc,close_utc:demo.active.close_utc},
-                demo.prices,demo.btcChange,true,{fullMarketWindow:true,labelToggle:document.getElementById('show-trade-labels')});
-            clearMarketLoadingState(host);
-            if(setupLive&&!marketLiveTimer){
-                marketLiveTimer=setInterval(()=>updateLegacyPolymarketEmbed({showLoading:false,setupLive:false}).catch(()=>{}),Math.max(1000,MARKET_LIVE_REFRESH_MS));
-            }
-            return;
-        }
-
         const seriesStale = !marketSeriesLastRefreshMs || (Date.now() - marketSeriesLastRefreshMs >= MARKET_SERIES_REFRESH_MS);
         if (!showLoading && !setupLive && allowFastPath && !seriesStale && marketSeriesCache?.active && marketSeriesCache?.slug && marketSeriesCache?.merged){
             const activeCheck=await fetch('/api/active-market',{headers:authHeaders()}).catch(()=>null);
@@ -1798,16 +2126,21 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
         }
 
         const activeResp = await fetch('/api/active-market', { headers: authHeaders() });
+        if(useSelectedChart(host)) return;
         if (!activeResp.ok){
             await ensureMarketLoaderVisible(host, showLoading);
+            if(useSelectedChart(host)) return;
             setMarketError(host, 'Market data is temporarily unavailable.');
             clearMarketLoadingState(host);
             return;
         }
         const active = await activeResp.json();
+        if(useSelectedChart(host)) return;
+        renderChartControls(host,active);
         const slug = active?.market?.slug;
         if (!slug){
             await ensureMarketLoaderVisible(host, showLoading);
+            if(useSelectedChart(host)) return;
             setMarketError(host, 'Today’s market could not be identified.');
             clearMarketLoadingState(host);
             return;
@@ -1821,6 +2154,7 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
                 const local = await fetchLocalMarketSeries(active, slug);
                 if (local){
                     await ensureMarketLoaderVisible(host, showLoading);
+                    if(useSelectedChart(host)) return;
                     marketSeriesCache = { active: local.active || active, slug, merged: local.merged, btcChange: local.btcChange };
                     marketSeriesLastRefreshMs = Date.now();
                     const liveSeries = local.hasLivePrice ? withLatestCurrentPoint(local.merged, local.cur) : local.merged;
@@ -1841,6 +2175,7 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
 
         if (!renderedYahoo){
             await ensureMarketLoaderVisible(host, showLoading);
+            if(useSelectedChart(host)) return;
             try {
                 await renderPolymarketFallback(host, active);
             } catch (fallbackErr) {
@@ -1853,8 +2188,9 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
     } catch (error) {
         console.error('Failed to load market card:', error);
         const host = document.getElementById('polymarket-embed-host');
-        if (host){
+        if (host && !useSelectedChart(host)){
             await ensureMarketLoaderVisible(host, showLoading);
+            if(useSelectedChart(host)) return;
             setMarketError(host, 'Market data is temporarily unavailable.');
             clearMarketLoadingState(host);
         }
@@ -1863,7 +2199,7 @@ async function updateLegacyPolymarketEmbed(opts = {}) {
         const queuedOptions=marketEmbedQueuedOptions;
         marketEmbedQueuedOptions=null;
         if(queuedOptions)queueMicrotask(()=>updateLegacyPolymarketEmbed(queuedOptions).catch(()=>{}));
-        if (setupLive && !marketLiveTimer && document.getElementById('page-user')?.classList.contains('active')){
+        if (chartHost && setupLive && !marketLiveTimer && !marketChartState(chartHost).selectedDate && document.getElementById('page-user')?.classList.contains('active')){
             marketLiveTimer = setInterval(()=>updateLegacyPolymarketEmbed({showLoading:false,setupLive:false}).catch(()=>{}), Math.max(1000,MARKET_LIVE_REFRESH_MS));
         }
     }
@@ -2345,6 +2681,7 @@ function renderActivity(body, trades){
                 tradeText('time',time),tradeText('quantity',quantity));
             if (currentActivityAccount === '*' && trade.account) row.append(tradeText('owner',trade.account));
         } else {
+            row.tabIndex = 0;
             const event = mapEvent(trade.event);
             const cells = [time,event,(Number(trade.size)||0).toFixed(4),
                 (Number(trade.price)||0).toFixed(trade.dry_run ? 3 : 2),
@@ -2365,37 +2702,70 @@ function pointFromActivity(key,page){
     const stage = document.querySelector(`${page || '#page-user'} .ym-graph-stage`);
     stage?.dispatchEvent(new CustomEvent('activityfocus',{detail:key}));
 }
-document.querySelectorAll('.activity-list').forEach(activityList=>{
+document.querySelectorAll('#trades-body,.activity-list').forEach(activityList=>{
     const page=activityList.closest('#page-test')?'#page-test':'#page-user';
     activityList.addEventListener('pointerover',event=>{
-        const row = event.target.closest('.activity-row');
+        const row = event.target.closest('.activity-row,tr[data-trade-key]');
         if (row && !row.contains(event.relatedTarget)) pointFromActivity(row.dataset.tradeKey,page);
     });
     activityList.addEventListener('pointerleave',()=>pointFromActivity(null,page));
-    activityList.addEventListener('focusin',event=>pointFromActivity(event.target.dataset.tradeKey,page));
+    activityList.addEventListener('focusin',event=>pointFromActivity(event.target.closest('.activity-row,tr[data-trade-key]')?.dataset.tradeKey,page));
     activityList.addEventListener('focusout',()=>pointFromActivity(null,page));
+    const openTradeFromRow=row=>{
+        if(!row) return;
+        const trade=currentActivityTrades.find(item=>item.key===row.dataset.tradeKey);
+        const date=trade?.market_date||trade?.market_close_date;
+        const host=document.querySelector(`${page} .polymarket-chart-frame`);
+        if(!trade||!date||!host) return;
+        const open=()=>selectChartDay(host,date,trade.key);
+        open();
+        const chart=host.closest('.market-embed-shell');
+        if(chart){
+            const rect=chart.getBoundingClientRect();
+            if(rect.top<0||rect.bottom>window.innerHeight) chart.scrollIntoView({behavior:'smooth',block:'center'});
+        }
+    };
+    activityList.addEventListener('click',event=>openTradeFromRow(event.target.closest('.activity-row,tr[data-trade-key]')));
+    activityList.addEventListener('keydown',event=>{
+        const row=event.target.closest('.activity-row,tr[data-trade-key]');
+        if((event.key==='Enter'||event.key===' ')&&row){
+            event.preventDefault();
+            openTradeFromRow(row);
+        }
+    });
 });
 document.addEventListener('keydown',event=>{
     if (event.key === 'Escape') pointFromActivity(null,document.querySelector('#page-test.active')?'#page-test':'#page-user');
 });
 
+async function loadChartTradeSession(marketDate,signal){
+    const account=$('#user-account')?.value;
+    const scope=isAdmin&&account==='*'?'all':String(isAdmin?account:currentUsername||'');
+    if(!scope) throw new Error('No account is selected for chart trades');
+    const endpoint=scope==='all'?'/api/trades/all':`/api/account/${encodeURIComponent(scope)}/trades`;
+    const trades=[];
+    let cursor=null;
+    do{
+        const params=new URLSearchParams({market_date:marketDate});
+        if(cursor) params.set('cursor',cursor);
+        const response=await fetch(`${endpoint}?${params.toString()}`,{headers:authHeaders(),signal,cache:'no-store'});
+        if(!response.ok) throw new Error(`Could not load chart trades (${response.status})`);
+        const payload=await response.json();
+        if(Array.isArray(payload.trades)) trades.push(...payload.trades);
+        cursor=payload.next_cursor||null;
+    }while(cursor&&!signal?.aborted);
+    for(const trade of trades) trade.key=trade.fill_id||JSON.stringify([trade.account,trade.ts,trade.event,trade.order_id,trade.size,trade.price]);
+    return trades;
+}
+
 async function loadTrades(name){
     const requestId = ++tradesRequestId;
     if(isAdmin&&isTestAccount(name)&&testFakeDataEnabled){
         startTestPreviewDateUpdates();
-        const demo=getTestPreviewData();
-        currentActivityAccount=String(name);
-        currentActivitySignature=`test-preview:${demo.date}`;
-        currentActivityTrades=demo.trades;
-        linkActivity(null);
-        activityRows.clear();
-        const body=$('#trades-body'),wrap=document.getElementById('trades-wrap'),empty=document.getElementById('user-empty');
-        renderActivity(body,demo.trades);
-        wrap?.classList.remove('hidden');
-        empty?.classList.add('hidden');
-        const count=document.getElementById('trade-count');
-        if(count)count.textContent=`${demo.trades.length} trades`;
-        document.querySelector('#page-user .ym-graph-stage')?.dispatchEvent(new Event('tradeschange'));
+        const host=document.getElementById('polymarket-embed-host');
+        const selectedDate=host?marketChartState(host).selectedDate:null;
+        const demo=getTestPreviewData(selectedDate?shiftChartDay(selectedDate,-1):'');
+        renderDemoActivity(demo,'user');
         return;
     }
     if (name !== currentActivityAccount) {
@@ -2455,7 +2825,7 @@ async function loadTrades(name){
             [trade.market_slug,trade.token_id,trade.ts,trade.event,trade.order_id,trade.size,trade.price]]);
         const occurrence = occurrences.get(identity) || 0;
         occurrences.set(identity,occurrence+1);
-        trade.key = identity + ':' + occurrence;
+        trade.key = trade.fill_id || identity + ':' + occurrence;
     }
     const signature = userTimezone + JSON.stringify(arr.map(r=>[r.key,r.ts,r.event,r.size,r.price,r.notional,r.token_id,r.market_slug,r.session_anchor,r.time_source,r.dry_run]));
     count?.removeAttribute('title');
@@ -3162,6 +3532,7 @@ function enhanceSelect(select){
     select.addEventListener('change', sync);
     select._syncEnhancedSelect = sync;
     rebuild();
+    return rebuild;
 }
 
 enhanceSelect(document.getElementById('pf-tr-auth-mode'));
