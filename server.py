@@ -3928,12 +3928,7 @@ def user_summary(account: Optional[str] = None, user: User = Depends(get_current
 
 @app.get("/api/history/daily")
 def daily_history(account: Optional[str] = None, user: User = Depends(get_current_user)):
-    """Return final calendar-day cash P&L from confirmed ledger entries.
-
-    Each account is summed independently before the results are combined.  The
-    current calendar day is intentionally excluded, and no redemption or cost
-    is guessed when the ledger did not record an actual cash amount.
-    """
+    """Return finalized P&L by completed 9 a.m. Pacific market session."""
     from collections import defaultdict
 
     requested = str(account or "").strip()
@@ -3950,57 +3945,119 @@ def daily_history(account: Optional[str] = None, user: User = Depends(get_curren
             and not folder.name.startswith((".", "_"))
         ]
 
-    by_day = defaultdict(lambda: {"bought": 0.0, "sold": 0.0, "redeemed": 0.0, "trades": 0, "accounts": set()})
-    today_et = now_et().astimezone(ET).date()
+    by_day = defaultdict(lambda: {"bought": 0.0, "cash_in": 0.0, "net": 0.0, "trades": 0, "accounts": set(), "has_cost_basis": True})
+    now_pt = datetime.now(PACIFIC_TZ)
+    legacy_present = False
+    incomplete = False
 
     for folder in folders:
-        for record in _read_jsonl(folder / "trades.jsonl", limit=50000):
+        ledger = folder / "trades.jsonl"
+        confirmed_rows = _read_jsonl(ledger, limit=50000) if ledger.exists() else []
+        if ledger.exists():
             try:
-                timestamp = datetime.fromisoformat(str(record.get("ts") or "").replace("Z", "+00:00"))
-                if timestamp.tzinfo is None:
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
-                trade_day = timestamp.date()
-            except (TypeError, ValueError):
-                continue
+                with ledger.open(encoding="utf-8") as stream:
+                    legacy_present = legacy_present or any('"session_anchor"' not in line for line in stream)
+            except OSError:
+                incomplete = True
 
-            # Today is still in progress. Daily P&L only represents complete,
-            # prior calendar days, regardless of the market's noon ET roll.
-            if trade_day >= today_et:
-                continue
+        # R09 publishes this ledger only after reconciling actual cash spent,
+        # payout and ending equity. Treat the two completion flags as finality.
+        equity_path = folder / "r09_account_daily_equity.csv"
+        if equity_path.is_file():
+            try:
+                with equity_path.open(newline="", encoding="utf-8") as stream:
+                    for row in csv.DictReader(stream):
+                        anchor = date.fromisoformat(row["session_anchor"])
+                        close_pt = datetime.combine(anchor + timedelta(days=1), datetime.min.time(), tzinfo=PACIFIC_TZ).replace(hour=9)
+                        if close_pt > now_pt:
+                            continue
+                        if row.get("resolution_confirmed", "").strip().lower() != "true" or row.get("redemption_complete", "").strip().lower() != "true":
+                            incomplete = True
+                            continue
+                        spent = float(row["cash_spent"])
+                        claim = float(row["claim_value"])
+                        net = float(row["pnl"])
+                        if not all(math.isfinite(value) for value in (spent, claim, net)) or spent < 0 or claim < 0:
+                            incomplete = True
+                            continue
+                        if not math.isclose(net, claim - spent, abs_tol=0.000001):
+                            incomplete = True
+                            continue
+                        # Ignore empty sessions and key completed results to market open date.
+                        if spent <= 0:
+                            continue
+                        trade_count = sum(
+                            1 for record in confirmed_rows
+                            if record.get("strategy") == row.get("strategy")
+                            and record.get("session_anchor") == row["session_anchor"]
+                            and str(record.get("event", "")).upper().startswith(("BUY_", "SELL_"))
+                            and record.get("execution_event_id")
+                        )
+                        if not trade_count:
+                            incomplete = True
+                            continue
+                        data = by_day[row["session_anchor"]]
+                        data["bought"] += spent
+                        data["cash_in"] += claim
+                        data["net"] += net
+                        data["trades"] += trade_count
+                        data["accounts"].add(folder.name)
+            except (OSError, KeyError, TypeError, ValueError, OverflowError):
+                incomplete = True
 
-            event = str(record.get("event") or "").upper()
-            value = _cash_value(record)
-            data = by_day[trade_day.isoformat()]
-            if event.startswith("BUY_"):
-                data["bought"] += value
-                data["trades"] += 1
-                data["accounts"].add(folder.name)
-            elif event.startswith("SELL_"):
-                data["sold"] += value
-                data["trades"] += 1
-                data["accounts"].add(folder.name)
-            elif event == "REDEEM" and value > 0:
-                data["redeemed"] += value
-                data["accounts"].add(folder.name)
+        # A small verified backfill can preserve finalized public history that
+        # predates this instance's session-equity writer. It lives in private
+        # state and carries source provenance with each market result.
+        backfill_path = folder / "verified_daily_pnl.json"
+        if backfill_path.is_file():
+            try:
+                backfill = json.loads(backfill_path.read_text(encoding="utf-8"))
+                for row in backfill.get("days", []):
+                    anchor = date.fromisoformat(row["date"])
+                    close_pt = datetime.combine(anchor + timedelta(days=1), datetime.min.time(), tzinfo=PACIFIC_TZ).replace(hour=9)
+                    if close_pt > now_pt:
+                        continue
+                    net = float(row["net"])
+                    trade_count = int(row["trades"])
+                    if not math.isfinite(net) or trade_count <= 0 or not row.get("source"):
+                        incomplete = True
+                        continue
+                    data = by_day[row["date"]]
+                    if folder.name in data["accounts"]:
+                        # A backfill may never overwrite or stack onto live rows.
+                        incomplete = True
+                        continue
+                    cost_basis = float(row.get("cost_basis") or 0.0)
+                    cash_in = float(row.get("cash_in") or 0.0)
+                    if not math.isfinite(cost_basis) or not math.isfinite(cash_in) or cost_basis < 0 or cash_in < 0:
+                        incomplete = True
+                        continue
+                    data["bought"] += cost_basis
+                    data["cash_in"] += cash_in
+                    data["net"] += net
+                    data["has_cost_basis"] = data["has_cost_basis"] and cost_basis > 0
+                    data["trades"] += trade_count
+                    data["accounts"].add(folder.name)
+            except (OSError, KeyError, TypeError, ValueError, OverflowError):
+                incomplete = True
 
     days = []
     for day, data in sorted(by_day.items(), reverse=True):
         if not data["trades"]:
             continue
-        cash_in = data["sold"] + data["redeemed"]
-        net = cash_in - data["bought"]
-        pnl_pct = (net / data["bought"] * 100.0) if data["bought"] > 0 else None
+        net = data["net"]
+        pnl_pct = (net / data["bought"] * 100.0) if data["has_cost_basis"] and data["bought"] > 0 else None
         days.append({
             "date": day,
             "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
             "trades": data["trades"],
             "accounts": len(data["accounts"]),
-            "cash_out": round(data["bought"], 2),
-            "cash_in": round(cash_in, 2),
+            "cash_out": round(data["bought"], 2) if data["has_cost_basis"] else None,
+            "cash_in": round(data["cash_in"], 2) if data["has_cost_basis"] else None,
             "net": round(net, 2),
         })
 
-    return {"days": days}
+    return {"days": days, "history_incomplete": incomplete or legacy_present}
 
 
 @app.get("/api/stats/overview")

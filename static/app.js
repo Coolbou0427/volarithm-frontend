@@ -2965,14 +2965,15 @@ function profileSafeValue(){
     return (el?.dataset?.value || '').trim();
 }
 
-function renderDailyPnlRows(list,days){
+function renderDailyPnlRows(list,days,historyIncomplete=false){
     if(!list)return;
     list.setAttribute('aria-busy','false');
     if(!days?.length){
-        list.innerHTML='<div class="daily-pnl-empty-state" role="status"><div class="empty-icon" aria-hidden="true">&#128196;</div><div class="empty-title">No trades yet</div><div class="empty-desc">Finalized daily results will appear here after confirmed trades.</div></div>';
+        list.innerHTML='<div class="daily-pnl-empty-state" role="status"><div class="empty-icon" aria-hidden="true">&#128196;</div><div class="empty-title">No finalized sessions yet</div><div class="empty-desc">Completed results will appear after a session is settled.</div></div>';
+        if(historyIncomplete) list.insertAdjacentHTML('beforeend','<div class="daily-pnl-empty">Some older results cannot be verified from the saved records.</div>');
         return;
     }
-    list.replaceChildren(...days.map((day)=>{
+    const rows = days.map((day)=>{
             const net = Number(day?.net) || 0;
             const pnlPct = typeof day?.pnl_pct === 'number' ? day.pnl_pct : NaN;
             const row = document.createElement('div');
@@ -3004,7 +3005,14 @@ function renderDailyPnlRows(list,days){
             numbers.append(result, returnValue);
             row.append(copy, numbers);
             return row;
-        }));
+        });
+    if(historyIncomplete){
+        const note=document.createElement('div');
+        note.className='daily-pnl-empty';
+        note.textContent='Some older results cannot be verified from the saved records.';
+        rows.push(note);
+    }
+    list.replaceChildren(...rows);
 }
 
 async function loadDailyPnl(accountName = null,listId='daily-pnl-list'){
@@ -3029,7 +3037,7 @@ async function loadDailyPnl(accountName = null,listId='daily-pnl-list'){
         if (!response.ok) throw new Error('Could not load daily P&L');
         const payload = await response.json().catch(()=>({}));
         if (requestId !== dailyPnlRequestId) return;
-        renderDailyPnlRows(list,Array.isArray(payload?.days)?payload.days:[]);
+        renderDailyPnlRows(list,Array.isArray(payload?.days)?payload.days:[],payload?.history_incomplete===true);
     }catch(error){
         if (requestId !== dailyPnlRequestId) return;
         list.setAttribute('aria-busy','false');
